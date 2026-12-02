@@ -1,0 +1,15 @@
+services:
+  palace-sync:
+    build: .
+    restart: unless-stopped
+    environment:
+      SERVER_PORT: ${SERVER_PORT:-8787}
+      SYNC_SECRET_KEY: ${SYNC_SECRET_KEY:?set SYNC_SECRET_KEY in .env or the environment}
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////data/palace-sync.db}
+    ports:
+      - "${SERVER_PORT:-8787}:${SERVER_PORT:-8787}"
+    volumes:
+      - palace-sync-data:/data
+
+volumes:
+  palace-sync-data:
