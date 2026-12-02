@@ -1,0 +1,229 @@
+//! Row types shared by CRUD commands, sync, and the AI bridge.
+//! Field names are snake_case and mirror the SQLite columns 1:1 so that a
+//! serialized row is also a valid sync payload.
+
+use rusqlite::Row;
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Distinguishes "field absent" (None) from "field explicitly null" (Some(None)).
+pub fn double_opt<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+// ---------------- goals ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Goal {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub target_weekly_hours: f64,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+pub const GOAL_COLS: &str =
+    "id, title, category, target_weekly_hours, status, created_at, updated_at, deleted_at";
+
+impl Goal {
+    pub fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(Goal {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            category: r.get(2)?,
+            target_weekly_hours: r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+            status: r.get(4)?,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+            deleted_at: r.get(7)?,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewGoal {
+    pub id: Option<String>,
+    pub title: String,
+    pub category: Option<String>,
+    pub target_weekly_hours: Option<f64>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GoalPatch {
+    pub title: Option<String>,
+    pub category: Option<String>,
+    pub target_weekly_hours: Option<f64>,
+    pub status: Option<String>,
+}
+
+// ---------------- milestones ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Milestone {
+    pub id: String,
+    pub goal_id: String,
+    pub title: String,
+    pub completed: bool,
+    pub sort_order: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+pub const MILESTONE_COLS: &str =
+    "id, goal_id, title, completed, sort_order, created_at, updated_at, deleted_at";
+
+impl Milestone {
+    pub fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(Milestone {
+            id: r.get(0)?,
+            goal_id: r.get(1)?,
+            title: r.get(2)?,
+            completed: r.get::<_, i64>(3)? != 0,
+            sort_order: r.get(4)?,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+            deleted_at: r.get(7)?,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewMilestone {
+    pub id: Option<String>,
+    pub goal_id: String,
+    pub title: String,
+    pub completed: Option<bool>,
+    pub sort_order: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MilestonePatch {
+    pub goal_id: Option<String>,
+    pub title: Option<String>,
+    pub completed: Option<bool>,
+    pub sort_order: Option<i64>,
+}
+
+// ---------------- schedule blocks ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleBlock {
+    pub id: String,
+    pub date: String,
+    pub start_time: String,
+    pub end_time: String,
+    pub goal_id: Option<String>,
+    pub milestone_id: Option<String>,
+    pub task_name: String,
+    pub completed: bool,
+    pub reflection_notes: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+pub const BLOCK_COLS: &str = "id, date, start_time, end_time, goal_id, milestone_id, task_name, \
+     completed, reflection_notes, created_at, updated_at, deleted_at";
+
+impl ScheduleBlock {
+    pub fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(ScheduleBlock {
+            id: r.get(0)?,
+            date: r.get(1)?,
+            start_time: r.get(2)?,
+            end_time: r.get(3)?,
+            goal_id: r.get(4)?,
+            milestone_id: r.get(5)?,
+            task_name: r.get(6)?,
+            completed: r.get::<_, i64>(7)? != 0,
+            reflection_notes: r.get(8)?,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+            deleted_at: r.get(11)?,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewBlock {
+    pub id: Option<String>,
+    pub date: String,
+    pub start_time: String,
+    pub end_time: String,
+    pub goal_id: Option<String>,
+    pub milestone_id: Option<String>,
+    pub task_name: String,
+    pub completed: Option<bool>,
+    pub reflection_notes: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BlockPatch {
+    pub date: Option<String>,
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
+    #[serde(default, deserialize_with = "double_opt")]
+    pub goal_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_opt")]
+    pub milestone_id: Option<Option<String>>,
+    pub task_name: Option<String>,
+    pub completed: Option<bool>,
+    #[serde(default, deserialize_with = "double_opt")]
+    pub reflection_notes: Option<Option<String>>,
+}
+
+// ---------------- block links ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockLink {
+    pub id: String,
+    pub block_id: String,
+    pub label: String,
+    pub action_type: String,
+    pub target_uri: String,
+    pub created_at: Option<String>,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+pub const LINK_COLS: &str =
+    "id, block_id, label, action_type, target_uri, created_at, updated_at, deleted_at";
+
+impl BlockLink {
+    pub fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(BlockLink {
+            id: r.get(0)?,
+            block_id: r.get(1)?,
+            label: r.get(2)?,
+            action_type: r.get(3)?,
+            target_uri: r.get(4)?,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+            deleted_at: r.get(7)?,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewLink {
+    pub id: Option<String>,
+    pub block_id: String,
+    pub label: String,
+    pub action_type: String,
+    pub target_uri: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LinkPatch {
+    pub label: Option<String>,
+    pub action_type: Option<String>,
+    pub target_uri: Option<String>,
+}

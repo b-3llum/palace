@@ -1,0 +1,295 @@
+import { forwardRef, useState } from "react";
+import type { CSSProperties, JSX } from "react";
+import { api, errorMessage } from "../lib/api";
+import { guessActionType } from "../lib/actions";
+import { toMinutes } from "../lib/time";
+import type { BlockLink, Goal, LinkActionType, ScheduleBlock } from "../lib/types";
+import { LINK_ICONS } from "./LinkChips";
+
+export interface BlockEditorProps {
+  block: ScheduleBlock;
+  links: BlockLink[];
+  goals: Goal[];
+  style: CSSProperties;
+  onClose: () => void;
+  onChanged: () => void | Promise<void>;
+  onError: (message: string) => void;
+}
+
+const FIELD =
+  "w-full rounded border border-line bg-surface-0 px-1.5 py-1 text-xs text-fg outline-none focus:border-accent";
+const BTN =
+  "rounded border border-line-strong bg-surface-2 px-2 py-1 text-xs text-fg-muted hover:text-fg disabled:opacity-50";
+
+const TYPES: LinkActionType[] = ["uri", "shell", "obsidian"];
+
+interface LinkFormProps {
+  initial?: BlockLink;
+  submitLabel: string;
+  onSubmit: (v: { label: string; target: string; type: LinkActionType }) => Promise<void>;
+  onCancel?: () => void;
+}
+
+function LinkForm({ initial, submitLabel, onSubmit, onCancel }: LinkFormProps): JSX.Element {
+  const [label, setLabel] = useState(initial?.label ?? "");
+  const [target, setTarget] = useState(initial?.target_uri ?? "");
+  const [type, setType] = useState<LinkActionType>(initial?.action_type ?? "uri");
+  const [touched, setTouched] = useState(!!initial);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    const t = target.trim();
+    if (!t) return;
+    setBusy(true);
+    try {
+      await onSubmit({ label: label.trim() || t, target: t, type });
+      if (!initial) {
+        setLabel("");
+        setTarget("");
+        setType("uri");
+        setTouched(false);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="flex flex-col gap-1"
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void submit();
+        }
+      }}
+    >
+      <div className="flex gap-1">
+        <input className={FIELD} placeholder="label" value={label} onChange={(e) => setLabel(e.target.value)} />
+        <select
+          className={`${FIELD} !w-24 shrink-0`}
+          value={type}
+          onChange={(e) => {
+            setType(e.target.value as LinkActionType);
+            setTouched(true);
+          }}
+        >
+          {TYPES.map((t) => (
+            <option key={t} value={t}>
+              {t}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="flex gap-1">
+        <input
+          className={FIELD}
+          placeholder="target (url, command, obsidian://...)"
+          value={target}
+          onChange={(e) => {
+            setTarget(e.target.value);
+            if (!touched) setType(guessActionType(e.target.value));
+          }}
+        />
+        <button type="button" className={BTN} disabled={busy || !target.trim()} onClick={() => void submit()}>
+          {submitLabel}
+        </button>
+        {onCancel && (
+          <button type="button" className={BTN} onClick={onCancel}>
+            ×
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export const BlockEditor = forwardRef<HTMLDivElement, BlockEditorProps>(function BlockEditor(
+  { block, links, goals, style, onClose, onChanged, onError },
+  ref,
+) {
+  const [name, setName] = useState(block.task_name);
+  const [goalId, setGoalId] = useState(block.goal_id ?? "");
+  const [start, setStart] = useState(block.start_time);
+  const [end, setEnd] = useState(block.end_time);
+  const [completed, setCompleted] = useState(block.completed);
+  const [notes, setNotes] = useState(block.reflection_notes ?? "");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editingLink, setEditingLink] = useState<string | null>(null);
+
+  const save = async () => {
+    if (!start || !end || toMinutes(start) >= toMinutes(end)) {
+      setError("Start must be before end.");
+      return;
+    }
+    if (!name.trim()) {
+      setError("Task name is required.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      await api.updateBlock(block.id, {
+        task_name: name.trim(),
+        goal_id: goalId || null,
+        start_time: start,
+        end_time: end,
+        completed,
+        reflection_notes: notes.trim() ? notes : null,
+      });
+      await onChanged();
+      onClose();
+    } catch (e) {
+      onError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    setBusy(true);
+    try {
+      await api.deleteBlock(block.id);
+      await onChanged();
+      onClose();
+    } catch (e) {
+      onError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const linkOp = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      await onChanged();
+    } catch (e) {
+      onError(errorMessage(e));
+    }
+  };
+
+  return (
+    <div
+      ref={ref}
+      style={style}
+      className="z-30 flex w-80 flex-col gap-2 rounded border border-line-strong bg-surface-1 p-3 text-xs text-fg shadow-2xl"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <input
+        className={`${FIELD} text-sm font-semibold`}
+        value={name}
+        autoFocus
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") void save();
+        }}
+        placeholder="Task name"
+      />
+      <label className="flex items-center gap-2 text-fg-muted">
+        <span className="w-10 shrink-0">Goal</span>
+        <select className={FIELD} value={goalId} onChange={(e) => setGoalId(e.target.value)}>
+          <option value="">— none —</option>
+          {goals.map((g) => (
+            <option key={g.id} value={g.id}>
+              {g.title}
+            </option>
+          ))}
+        </select>
+      </label>
+      <div className="flex items-center gap-2 text-fg-muted">
+        <span className="w-10 shrink-0">Time</span>
+        <input type="time" step={900} className={FIELD} value={start} onChange={(e) => setStart(e.target.value)} />
+        <span>→</span>
+        <input type="time" step={900} className={FIELD} value={end} onChange={(e) => setEnd(e.target.value)} />
+      </div>
+      <label className="flex items-center gap-2 text-fg-muted">
+        <input type="checkbox" checked={completed} onChange={(e) => setCompleted(e.target.checked)} />
+        Completed
+      </label>
+      <textarea
+        className={`${FIELD} h-16 resize-y`}
+        placeholder="Reflection notes"
+        value={notes}
+        onChange={(e) => setNotes(e.target.value)}
+      />
+
+      <div className="flex flex-col gap-1 border-t border-line pt-2">
+        <div className="text-[10px] uppercase tracking-wider text-fg-dim">Links</div>
+        {links.map((l) =>
+          editingLink === l.id ? (
+            <LinkForm
+              key={l.id}
+              initial={l}
+              submitLabel="ok"
+              onCancel={() => setEditingLink(null)}
+              onSubmit={async (v) => {
+                await linkOp(() =>
+                  api.updateLink(l.id, { label: v.label, target_uri: v.target, action_type: v.type }),
+                );
+                setEditingLink(null);
+              }}
+            />
+          ) : (
+            <div key={l.id} className="flex items-center gap-1.5">
+              <span aria-hidden className="shrink-0 text-fg-muted">
+                {LINK_ICONS[l.action_type]}
+              </span>
+              <span className="truncate text-fg" title={l.target_uri}>
+                {l.label}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-fg-dim">{l.target_uri}</span>
+              <button type="button" className="text-fg-muted hover:text-fg" onClick={() => setEditingLink(l.id)}>
+                edit
+              </button>
+              <button
+                type="button"
+                className="text-fg-muted hover:text-danger"
+                onClick={() => void linkOp(() => api.deleteLink(l.id))}
+              >
+                ×
+              </button>
+            </div>
+          ),
+        )}
+        <LinkForm
+          submitLabel="Add"
+          onSubmit={(v) =>
+            linkOp(() =>
+              api.createLink({ block_id: block.id, label: v.label, action_type: v.type, target_uri: v.target }),
+            )
+          }
+        />
+      </div>
+
+      {error && <div className="text-danger">{error}</div>}
+      <div className="flex items-center justify-between border-t border-line pt-2">
+        <button
+          type="button"
+          disabled={busy}
+          className={`rounded border px-2 py-1 text-xs disabled:opacity-50 ${
+            confirmDelete ? "border-danger bg-danger text-surface-0" : "border-line-strong text-danger hover:border-danger"
+          }`}
+          onClick={() => (confirmDelete ? void remove() : setConfirmDelete(true))}
+          onBlur={() => setConfirmDelete(false)}
+        >
+          {confirmDelete ? "Confirm delete" : "Delete"}
+        </button>
+        <div className="flex gap-1">
+          <button type="button" className={BTN} onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            className="rounded bg-accent px-3 py-1 text-xs font-semibold text-surface-0 hover:bg-accent-strong disabled:opacity-50"
+            onClick={() => void save()}
+          >
+            Save
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
