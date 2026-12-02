@@ -23,7 +23,13 @@ pub fn run() {
         )
         .manage(focus::FocusState::default())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
+            // PALACE_DATA_DIR keeps the database and settings in another folder
+            // (demos, screenshots, testing without touching real data).
+            let override_dir = std::env::var_os("PALACE_DATA_DIR").map(std::path::PathBuf::from);
+            let data_dir = match &override_dir {
+                Some(d) => d.clone(),
+                None => app.path().app_data_dir()?,
+            };
             std::fs::create_dir_all(&data_dir)?;
             let db_path = data_dir.join("palace.db");
             let db = db::Db::open(&db_path)
@@ -31,7 +37,10 @@ pub fn run() {
             log::info!("database at {} (client {})", db_path.display(), db.client_id);
             app.manage(db);
 
-            let config_dir = app.path().app_config_dir()?;
+            let config_dir = match override_dir {
+                Some(d) => d,
+                None => app.path().app_config_dir()?,
+            };
             app.manage(settings::SettingsStore::load(config_dir.join("settings.json")));
 
             focus::register_focus_shortcut(app.handle());

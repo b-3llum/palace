@@ -139,13 +139,31 @@ async fn run_claude_at(path: &Path, prompt: &str, timeout: Duration) -> CmdResul
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = if stderr.trim().is_empty() { &stdout } else { stderr.trim() };
-        return err(format!("claude CLI exited with {}: {}", output.status, detail));
+        return err(format!(
+            "claude CLI exited with {}: {}",
+            output.status,
+            failure_detail(&stderr, &stdout)
+        ));
     }
     if stdout.is_empty() {
         return err("claude CLI returned no output");
     }
     Ok(stdout)
+}
+
+/// Error text for a failed CLI run: stderr and stdout combined, minus the
+/// "Warning: this sign-in ends…" notice that otherwise hides the real error.
+fn failure_detail(stderr: &str, stdout: &str) -> String {
+    let keep = |l: &&str| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with("Warning: this sign-in ends")
+    };
+    let lines: Vec<&str> = stderr.lines().filter(keep).chain(stdout.lines().filter(keep)).collect();
+    if lines.is_empty() {
+        "no error output (try running `claude -p` in a terminal)".into()
+    } else {
+        lines.join("\n").chars().take(1500).collect()
+    }
 }
 
 /// Pulls the first JSON array out of model output (tolerates ``` fences and prose).

@@ -1,48 +1,97 @@
-# Palace
+<p align="center">
+  <img src="docs/images/banner.svg" alt="Palace" width="100%">
+</p>
 
-Local-first Windows desktop **AI Goal & Task Harness** — Tauri v2 (Rust) + React 19 + TypeScript + Tailwind CSS v4, SQLite on-device, optional self-hosted sync.
+<p align="center">
+  A local-first desktop planner that turns goals into milestones and milestones into time blocks on your day.
+</p>
 
-## Run
+<p align="center">
+  <a href="https://github.com/b-3llum/palace/releases">Download</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#sync-across-devices">Sync</a> ·
+  <a href="#development">Development</a>
+</p>
+
+---
+
+![Timeline and goals](docs/images/timeline.png)
+
+## Features
+
+- **Day timeline**: drag out time blocks from 06:00 to 23:00, colored by goal category, with a live "now" line.
+- **Goals and milestones**: set a weekly hour target for each goal, break it into milestones, and drag milestones onto the timeline.
+- **AI planning**: describe what you want in plain language. Claude proposes goals, milestones and blocks, and nothing changes until you apply them.
+- **Focus mode**: a clock with your current task covers every screen except the one you work on. You can also lock every screen.
+- **Links on blocks**: open a URL, an Obsidian note or a shell command straight from a block.
+- **Scratchpad**: quick notes at the bottom, copyable as an Obsidian link.
+- **Works offline**: everything is stored in a local SQLite database. Sync to your own server is optional.
+- **Resizable panels**: drag a panel's edge to resize it and double-click to reset. Sizes are remembered.
+
+### AI planning
+
+![AI plan panel](docs/images/ai-plan.png)
+
+Press `A` or click **✦ AI**. The **Plan** tab sees your goals, open milestones and the next 7 days. The other tabs break a goal into milestones, schedule unscheduled work, and write a daily review.
+
+Requires the [Claude Code CLI](https://docs.claude.com/en/docs/claude-code) (`claude`) to be installed and signed in.
+
+### Focus mode
+
+![Focus clock on a side screen](docs/images/focus.png)
+
+| Action | How |
+| --- | --- |
+| Focus (workspace screen stays free) | **Focus** button or `F` |
+| Lock every screen | **Lock all** button or `Shift+F` |
+| Toggle from any app | `Ctrl+Alt+F` (configurable) |
+| Exit | **Exit Focus**, the global shortcut, or `Esc` in Lock all |
+
+Pick your workspace screen in **Settings → General**.
+
+### Settings
+
+<p>
+  <img src="docs/images/settings.png" alt="Settings: general" width="49%">
+  <img src="docs/images/deploy.png" alt="Settings: server deploy" width="49%">
+</p>
+
+## Install
+
+1. Download `Palace_x.y.z_x64-setup.exe` (or the `.msi`) from [Releases](https://github.com/b-3llum/palace/releases).
+2. Run it. Builds are unsigned, so if Windows SmartScreen warns you, choose **More info → Run anyway**.
+
+Your data lives in `%APPDATA%\dev.palace.harness\` (`palace.db`, `settings.json`).
+
+## Sync across devices
+
+Palace can sync to a small self-hosted server (FastAPI + SQLite in Docker).
+
+- **From the app**: go to **Settings → Server Deploy**, enter your VPS's SSH details and click **Deploy**. Palace copies the server over `scp`, starts it with `docker compose`, and fills in the sync URL and token for you.
+- **By hand**: see [`server/README.md`](server/README.md).
+
+The server listens on `127.0.0.1` by default. To reach it from your devices, put it behind a TLS reverse proxy (nginx or Caddy) or an SSH/WireGuard tunnel. Don't expose plain HTTP to the internet.
+
+## Development
+
+Requires Node 20+, Rust (stable) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for Windows.
 
 ```sh
 npx pnpm@9 install
-npx pnpm@9 tauri dev          # dev
-npx pnpm@9 tauri build        # installer in src-tauri/target/release/bundle
+npx pnpm@9 tauri dev      # run in development
+npx pnpm@9 tauri build    # installers in src-tauri/target/release/bundle
 ```
 
-Checks: `cargo check` / `cargo test` in `src-tauri/`, `npx tsc --noEmit` at the root, `python test_sync.py` in `server/`.
+Tests: `cargo test` in `src-tauri/`, `npx tsc --noEmit` at the root, and `python test_sync.py` in `server/`.
 
-## Layout
+Set `PALACE_DATA_DIR` to run against a separate database and settings folder (handy for demos and testing).
 
-| Path | What |
+| Folder | What's inside |
 | --- | --- |
-| `src-tauri/migrations/` | `001_core_tables.sql` (spec schema, verbatim) + `002_…` (additive, see below) |
-| `src-tauri/src/db.rs` | connection, migrations (`PRAGMA user_version`), `changes_log` writer |
-| `src-tauri/src/crud.rs` | CRUD for goals / milestones / schedule_blocks / block_links + query helpers |
-| `src-tauri/src/focus.rs` | Focus Chamber: clock overlays on every screen except the workspace screen (or all screens), global shortcuts |
-| `src-tauri/src/ai_bridge.rs` | `claude -p` bridge: decompose, schedule, daily review |
-| `src-tauri/src/ai_assist.rs` | AI → Plan: free-form requests → validated create goal / milestone / block actions |
-| `src-tauri/src/sync.rs` | push cursor, LWW apply of remote changes |
-| `src-tauri/src/settings.rs` | JSON settings in the app-config dir |
-| `src-tauri/src/deploy.rs` | Settings → Server Deploy: `scp` + `ssh docker compose up` via the local OpenSSH client |
-| `src/components/` | TimeBlockMatrix, BlockEditor, LinkChips, GoalDrawer, Scratchpad, FocusMode, FocusOverlay, AiPanel (Plan / Decompose / Schedule / Review), AiPlan, ResizeHandle, Settings (General / Sync Server / Server Deploy tabs) |
-| `src/lib/api.ts` | typed wrappers for every Tauri command |
-| `src/hooks/useSyncEngine.ts` | background sync loop (interval from settings, default 60 s), Sync Now, connection test |
-| `src/hooks/useSettings.ts` | load/save the persisted settings |
-| `server/` | FastAPI sync server (see `server/README.md`) |
-
-Data lives in `%APPDATA%\dev.palace.harness\` (`palace.db`, `settings.json`).
-
-## Deviations from the original spec (deliberate)
-
-- **Focus mode:** *Workspace* (default) puts a clock (time, current task, elapsed) on every screen except the workspace screen (Settings → General; default = primary display), which stays usable. *Lock all* covers every screen. In-app `F` = default mode, `Shift+F` = lock all; the global shortcut (default `Ctrl+Alt+F`) toggles from anywhere. A *global* bare `F` would swallow the key in other apps, and global `Escape` is registered only in lock-all mode so apps on the workspace screen keep their Escape key.
-- **Resizable panels:** drag the edge of the goals panel, AI panel or scratchpad; double-click to reset. Sizes persist.
-- **Migration 002** adds `schedule_blocks.milestone_id` (needed for `get_unscheduled_milestones` and drag-from-drawer), `block_links.created_at/deleted_at` (soft delete like the other tables), and `sync_metadata.last_pushed_seq/last_pulled_at` (push by local seq, pull by server receive-time → immune to device clock skew).
-- **Claude CLI prompt goes over stdin** (`claude -p --output-format text`), avoiding Windows quoting issues with `.cmd` shims. Timeout defaults to 30 s and is configurable in Settings (real requests often need longer).
-- `synthesize_schedule` validates every model-proposed block against the actual free time; anything invalid/missing is placed by a deterministic packer (marked `source: "fallback"`).
-- Deletes cascade softly: goal → milestones, block → links.
-- Window `dragDropEnabled: false` — required on Windows for HTML5 drag-and-drop inside the webview.
+| `src/` | React 19 + TypeScript + Tailwind v4 UI |
+| `src-tauri/` | Tauri v2 / Rust backend: SQLite, focus overlays, Claude CLI bridge, sync, deploy |
+| `server/` | Self-hosted sync server |
 
 ## Font
 
-OpenMono Nerd v1.001 (SIL OFL 1.1, `src/assets/fonts/OFL.txt`) — Regular, Bold, Italic WOFF2.
+The bundled font is OpenMono Nerd (SIL OFL 1.1, see `src/assets/fonts/OFL.txt`).
