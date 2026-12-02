@@ -1,0 +1,170 @@
+//! SQLite access layer: connection state, migrations, change logging, shared helpers.
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Serialize, Serializer};
+
+/// Ordered list of migrations. `PRAGMA user_version` records the last applied one.
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/001_core_tables.sql")),
+    (2, include_str!("../migrations/002_links_milestones_sync_cursors.sql")),
+];
+
+/// Error type returned by every command. Serializes to a plain string for the frontend.
+#[derive(Debug)]
+pub struct AppError(pub String);
+
+impl<E: std::fmt::Display> From<E> for AppError {
+    fn from(e: E) -> Self {
+        AppError(e.to_string())
+    }
+}
+
+impl Serialize for AppError {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+pub type CmdResult<T> = Result<T, AppError>;
+
+pub fn err<T>(msg: impl Into<String>) -> CmdResult<T> {
+    Err(AppError(msg.into()))
+}
+
+/// Managed Tauri state holding the single SQLite connection.
+pub struct Db {
+    conn: Mutex<Connection>,
+    pub client_id: String,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> CmdResult<Self> {
+        let mut conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        run_migrations(&mut conn)?;
+        let client_id = ensure_client_id(&conn)?;
+        Ok(Db {
+            conn: Mutex::new(conn),
+            client_id,
+        })
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A poisoned mutex only means a previous command panicked mid-operation;
+        // SQLite itself rolled back any open transaction, so the connection is usable.
+        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+fn run_migrations(conn: &mut Connection) -> CmdResult<()> {
+    let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    for (version, sql) in MIGRATIONS {
+        if *version > current {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)
+                .map_err(|e| AppError(format!("migration {version} failed: {e}")))?;
+            tx.pragma_update(None, "user_version", version)?;
+            tx.commit()?;
+            log::info!("applied migration {version}");
+        }
+    }
+    Ok(())
+}
+
+fn ensure_client_id(conn: &Connection) -> CmdResult<String> {
+    let existing: Option<String> = conn
+        .query_row("SELECT client_id FROM sync_metadata LIMIT 1", [], |r| r.get(0))
+        .optional()?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let id = new_id();
+    conn.execute(
+        "INSERT INTO sync_metadata (client_id, last_synced_at) VALUES (?1, NULL)",
+        params![id],
+    )?;
+    Ok(id)
+}
+
+/// ISO 8601 UTC timestamp with millisecond precision, e.g. `2026-12-02T05:35:00.123Z`.
+pub fn now_iso() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+#[derive(Clone, Copy)]
+pub enum Op {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl Op {
+    fn as_str(self) -> &'static str {
+        match self {
+            Op::Insert => "INSERT",
+            Op::Update => "UPDATE",
+            Op::Delete => "DELETE",
+        }
+    }
+}
+
+/// Append a row snapshot to `changes_log`. Must be called inside the same
+/// transaction as the mutation it describes.
+pub fn log_change<T: Serialize>(
+    tx: &Transaction<'_>,
+    client_id: &str,
+    entity: &str,
+    entity_id: &str,
+    op: Op,
+    row: &T,
+) -> CmdResult<()> {
+    let payload = serde_json::to_string(row)?;
+    tx.execute(
+        "INSERT INTO changes_log (entity, entity_id, operation, payload, client_id, timestamp)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![entity, entity_id, op.as_str(), payload, client_id, now_iso()],
+    )?;
+    Ok(())
+}
+
+// ---------- validation helpers ----------
+
+pub fn validate_date(d: &str) -> CmdResult<()> {
+    chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
+        .map(|_| ())
+        .map_err(|_| AppError(format!("invalid date '{d}', expected YYYY-MM-DD")))
+}
+
+pub fn validate_time(t: &str) -> CmdResult<()> {
+    let ok = t.len() == 5
+        && chrono::NaiveTime::parse_from_str(t, "%H:%M").is_ok();
+    if ok {
+        Ok(())
+    } else {
+        err(format!("invalid time '{t}', expected HH:MM (24h)"))
+    }
+}
+
+/// "HH:MM" -> minutes since midnight. Assumes the input was validated.
+pub fn time_to_minutes(t: &str) -> i64 {
+    let mut it = t.split(':');
+    let h: i64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let m: i64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    h * 60 + m
+}
+
+pub fn minutes_to_time(m: i64) -> String {
+    let m = m.clamp(0, 23 * 60 + 59);
+    format!("{:02}:{:02}", m / 60, m % 60)
+}

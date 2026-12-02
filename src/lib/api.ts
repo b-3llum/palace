@@ -1,0 +1,76 @@
+// Typed wrappers around every Tauri command (see src-tauri/src/lib.rs).
+// Commands use `rename_all = "snake_case"`, so argument keys are snake_case.
+// Rejections are plain strings (AppError serializes to its message).
+
+import { invoke } from "@tauri-apps/api/core";
+import type * as T from "./types";
+
+export function errorMessage(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e instanceof Error) return e.message;
+  return JSON.stringify(e);
+}
+
+export const api = {
+  // goals
+  createGoal: (goal: T.NewGoal) => invoke<T.Goal>("create_goal", { goal }),
+  updateGoal: (id: string, patch: T.GoalPatch) => invoke<T.Goal>("update_goal", { id, patch }),
+  deleteGoal: (id: string) => invoke<void>("delete_goal", { id }),
+  listGoals: (status?: T.GoalStatus) => invoke<T.Goal[]>("list_goals", { status: status ?? null }),
+  getGoal: (id: string) => invoke<T.Goal>("get_goal", { id }),
+
+  // milestones
+  createMilestone: (milestone: T.NewMilestone) => invoke<T.Milestone>("create_milestone", { milestone }),
+  updateMilestone: (id: string, patch: T.MilestonePatch) =>
+    invoke<T.Milestone>("update_milestone", { id, patch }),
+  deleteMilestone: (id: string) => invoke<void>("delete_milestone", { id }),
+  listMilestones: () => invoke<T.Milestone[]>("list_milestones"),
+  getMilestone: (id: string) => invoke<T.Milestone>("get_milestone", { id }),
+  getMilestonesForGoal: (goal_id: string) => invoke<T.Milestone[]>("get_milestones_for_goal", { goal_id }),
+  getUnscheduledMilestones: (date: string) => invoke<T.Milestone[]>("get_unscheduled_milestones", { date }),
+
+  // schedule blocks
+  createBlock: (block: T.NewBlock) => invoke<T.ScheduleBlock>("create_block", { block }),
+  updateBlock: (id: string, patch: T.BlockPatch) => invoke<T.ScheduleBlock>("update_block", { id, patch }),
+  deleteBlock: (id: string) => invoke<void>("delete_block", { id }),
+  listBlocks: (from?: string, to?: string) =>
+    invoke<T.ScheduleBlock[]>("list_blocks", { from: from ?? null, to: to ?? null }),
+  getBlock: (id: string) => invoke<T.ScheduleBlock>("get_block", { id }),
+  getBlocksForDate: (date: string) => invoke<T.ScheduleBlock[]>("get_blocks_for_date", { date }),
+
+  // block links
+  createLink: (link: T.NewLink) => invoke<T.BlockLink>("create_link", { link }),
+  updateLink: (id: string, patch: T.LinkPatch) => invoke<T.BlockLink>("update_link", { id, patch }),
+  deleteLink: (id: string) => invoke<void>("delete_link", { id }),
+  listLinks: (block_id?: string) => invoke<T.BlockLink[]>("list_links", { block_id: block_id ?? null }),
+  getLink: (id: string) => invoke<T.BlockLink>("get_link", { id }),
+  getLinksForDate: (date: string) => invoke<T.BlockLink[]>("get_links_for_date", { date }),
+
+  // settings
+  getSettings: () => invoke<T.Settings>("get_settings"),
+  saveSettings: (settings: T.Settings) => invoke<T.Settings>("save_settings", { settings }),
+
+  // focus chamber
+  enterFocus: () => invoke<T.FocusStatus>("enter_focus"),
+  exitFocus: () => invoke<T.FocusStatus>("exit_focus"),
+  getFocusStatus: () => invoke<T.FocusStatus>("get_focus_status"),
+  listMonitors: () => invoke<T.MonitorInfo[]>("list_monitors"),
+
+  // ai bridge
+  decomposeGoal: (goal_text: string) => invoke<T.Subtask[]>("decompose_goal", { goal_text }),
+  synthesizeSchedule: (date: string, tasks: T.Subtask[]) =>
+    invoke<T.ProposedBlock[]>("synthesize_schedule", { date, tasks }),
+  generateDailyReview: (date: string) => invoke<string>("generate_daily_review", { date }),
+  checkClaudeCli: () => invoke<T.ClaudeStatus>("check_claude_cli"),
+
+  // sync
+  syncStatus: () => invoke<T.SyncStatus>("sync_status"),
+  syncPendingChanges: (limit?: number) =>
+    invoke<T.OutgoingChange[]>("sync_pending_changes", { limit: limit ?? null }),
+  syncMarkPushed: (up_to_seq: number) => invoke<T.SyncStatus>("sync_mark_pushed", { up_to_seq }),
+  syncApplyRemote: (changes: T.IncomingChange[], pulled_at: string) =>
+    invoke<T.ApplyResult>("sync_apply_remote", { changes, pulled_at }),
+};
+
+/** Event emitted by the backend whenever focus mode starts or ends (payload: FocusStatus). */
+export const FOCUS_EVENT = "focus-changed";

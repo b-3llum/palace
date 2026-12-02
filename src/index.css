@@ -1,0 +1,95 @@
+@import "tailwindcss";
+
+/* OpenMono Nerd (SIL OFL 1.1, see src/assets/fonts/OFL.txt) */
+@font-face {
+  font-family: "OpenMono Nerd";
+  src: url("./assets/fonts/OpenMonoNerd-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono Nerd";
+  src: url("./assets/fonts/OpenMonoNerd-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono Nerd";
+  src: url("./assets/fonts/OpenMonoNerd-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+/*
+ * Design tokens. Use these utilities everywhere instead of raw zinc/gray:
+ *   bg-surface-0..3   app background → raised panels → inputs/hover
+ *   border-line       hairline borders;  border-line-strong for focus/active
+ *   text-fg / text-fg-muted / text-fg-dim
+ *   accent (bg-accent, text-accent, ring-accent), ok, warn, danger
+ */
+@theme {
+  --font-sans: "OpenMono Nerd", ui-monospace, monospace;
+  --font-mono: "OpenMono Nerd", ui-monospace, monospace;
+
+  --color-surface-0: #0a0a0b;
+  --color-surface-1: #111114;
+  --color-surface-2: #18181d;
+  --color-surface-3: #222229;
+  --color-line: #26262e;
+  --color-line-strong: #3a3a46;
+
+  --color-fg: #e6e6eb;
+  --color-fg-muted: #9a9aa8;
+  --color-fg-dim: #5f5f6c;
+
+  --color-accent: #8aa4ff;
+  --color-accent-strong: #5b7cfa;
+  --color-ok: #5fd39a;
+  --color-warn: #f2c14e;
+  --color-danger: #f26d6d;
+}
+
+:root {
+  font-family: "OpenMono Nerd", ui-monospace, monospace;
+  font-variant-ligatures: normal;
+  color-scheme: dark;
+  background: var(--color-surface-0);
+  color: var(--color-fg);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+input,
+textarea,
+select,
+button {
+  font: inherit;
+  color: inherit;
+}
+
+code,
+pre,
+kbd {
+  font-family: inherit;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--color-accent) 35%, transparent);
+}
