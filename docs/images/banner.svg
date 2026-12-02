@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="240" viewBox="0 0 1280 240" font-family="'JetBrains Mono','SFMono-Regular',Consolas,'Liberation Mono',monospace">
-  <rect width="1280" height="240" rx="12" fill="#09090b"/>
-  <text x="640" y="122" text-anchor="middle" font-size="64" font-weight="700" fill="#06b6d4" letter-spacing="-1">palace</text>
-  <line x1="610" y1="146" x2="670" y2="146" stroke="#22d3ee" stroke-width="2"/>
-  <text x="640" y="182" text-anchor="middle" font-size="16" fill="#71717a">goals → milestones → time blocks</text>
-</svg>
