@@ -1,6 +1,6 @@
 [package]
 name = "palace"
-version = "0.1.0"
+version = "0.2.0"
 description = "Palace — local-first AI goal & task harness"
 authors = ["Palace"]
 edition = "2021"
