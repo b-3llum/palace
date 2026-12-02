@@ -26,6 +26,9 @@ export function normalizeSettings(s: Settings): Settings {
     sync_token: s.sync_token.trim(),
     ai_timeout_secs: int(s.ai_timeout_secs, 5, 3600, 30),
     sync_interval_secs: int(s.sync_interval_secs, 10, 86_400, 60),
+    claude_model: (s.claude_model ?? "").trim() || "default",
+    notifications_enabled: !!s.notifications_enabled,
+    notification_lead_minutes: int(s.notification_lead_minutes, 1, 1440, 10),
     deploy: {
       ...s.deploy,
       host: s.deploy.host.trim(),

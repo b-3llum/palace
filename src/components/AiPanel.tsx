@@ -210,7 +210,7 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
     api
       .checkClaudeCli()
       .then((s) => alive && setStatus(s))
-      .catch((e) => alive && setStatus({ available: false, path: null, message: errorMessage(e) }));
+      .catch((e) => alive && setStatus({ available: false, path: null, message: errorMessage(e), model: "default" }));
     setLinkGoalId(initialGoal?.id ?? "");
     if (initialGoal) {
       setTab("decompose");
@@ -368,6 +368,14 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
                 : status.available
                   ? "claude CLI ready"
                   : status.message}
+              {status && (
+                <span
+                  title="Model passed to the claude CLI (Settings → General)"
+                  className="rounded border border-zinc-700 px-1.5 py-px text-[12px] text-zinc-400"
+                >
+                  {status.model === "default" ? "default model" : status.model}
+                </span>
+              )}
             </span>
           </div>
           <button type="button" onClick={onClose} className="text-fg-muted hover:text-fg" aria-label="Close">

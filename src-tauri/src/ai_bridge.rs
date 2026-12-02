@@ -41,6 +41,8 @@ pub struct ClaudeStatus {
     pub available: bool,
     pub path: Option<String>,
     pub message: String,
+    /// Model passed to the CLI ("default" = the CLI's own default).
+    pub model: String,
 }
 
 // =====================================================================
@@ -103,13 +105,26 @@ pub(crate) async fn run_claude_min(settings: &SettingsStore, prompt: &str, min_s
         return Err(AppError(not_found_message()));
     };
     let timeout = Duration::from_secs(cfg.ai_timeout_secs.max(min_secs));
-    run_claude_at(&path, prompt, timeout).await
+    run_claude_at(&path, prompt, timeout, model_flag(&cfg.claude_model)).await
 }
 
-async fn run_claude_at(path: &Path, prompt: &str, timeout: Duration) -> CmdResult<String> {
+/// The `--model` value for a configured model, or None for "default"/empty.
+/// Only plain alias/model-id characters are accepted (settings.json is hand-editable).
+pub(crate) fn model_flag(model: &str) -> Option<&str> {
+    let m = model.trim();
+    let valid = !m.is_empty()
+        && !m.eq_ignore_ascii_case("default")
+        && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '[' | ']'));
+    valid.then_some(m)
+}
+
+async fn run_claude_at(path: &Path, prompt: &str, timeout: Duration, model: Option<&str>) -> CmdResult<String> {
     let mut cmd = Command::new(path);
-    cmd.args(["-p", "--output-format", "text"])
-        .stdin(Stdio::piped())
+    cmd.args(["-p", "--output-format", "text"]);
+    if let Some(m) = model {
+        cmd.args(["--model", m]);
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -505,16 +520,20 @@ pub async fn generate_daily_review(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn check_claude_cli(settings: State<'_, SettingsStore>) -> CmdResult<ClaudeStatus> {
-    Ok(match resolve_claude(&settings.get().claude_path) {
+    let cfg = settings.get();
+    let model = model_flag(&cfg.claude_model).unwrap_or("default").to_string();
+    Ok(match resolve_claude(&cfg.claude_path) {
         Some(p) => ClaudeStatus {
             available: true,
             path: Some(p.display().to_string()),
             message: "claude CLI found".into(),
+            model,
         },
         None => ClaudeStatus {
             available: false,
             path: None,
             message: not_found_message(),
+            model,
         },
     })
 }
@@ -542,6 +561,15 @@ mod tests {
         assert_eq!(v[0].estimated_minutes, 45);
         assert_eq!(v[0].priority, "high");
         assert!(parse_subtasks("not json").is_none());
+    }
+
+    #[test]
+    fn model_flag_filters_default_and_junk() {
+        assert_eq!(model_flag("default"), None);
+        assert_eq!(model_flag(""), None);
+        assert_eq!(model_flag(" sonnet "), Some("sonnet"));
+        assert_eq!(model_flag("opus"), Some("opus"));
+        assert_eq!(model_flag("opus; rm -rf"), None);
     }
 
     #[test]

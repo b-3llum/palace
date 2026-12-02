@@ -27,12 +27,19 @@ const SYNC_TABLES: &[(&str, &[&str])] = &[
         "schedule_blocks",
         &[
             "id", "date", "start_time", "end_time", "goal_id", "milestone_id", "task_name",
-            "completed", "reflection_notes", "created_at", "updated_at", "deleted_at",
+            "completed", "reflection_notes", "created_at", "updated_at", "deleted_at", "template_id",
         ],
     ),
     (
         "block_links",
         &["id", "block_id", "label", "action_type", "target_uri", "created_at", "updated_at", "deleted_at"],
+    ),
+    (
+        "block_templates",
+        &[
+            "id", "task_name", "goal_id", "milestone_id", "start_time", "end_time", "recurrence",
+            "days_of_week", "active", "created_at", "updated_at", "deleted_at",
+        ],
     ),
 ];
 
@@ -295,6 +302,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("../migrations/001_core_tables.sql")).unwrap();
         conn.execute_batch(include_str!("../migrations/002_links_milestones_sync_cursors.sql")).unwrap();
+        conn.execute_batch(include_str!("../migrations/003_recurring_blocks.sql")).unwrap();
         let mk = |title: &str, ts: &str| IncomingChange {
             entity: "goals".into(),
             entity_id: "g1".into(),

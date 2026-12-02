@@ -1,9 +1,9 @@
 import { forwardRef, useState } from "react";
 import type { CSSProperties, JSX } from "react";
-import { api, errorMessage } from "../lib/api";
+import { announceDataChanged, api, errorMessage } from "../lib/api";
 import { guessActionType } from "../lib/actions";
-import { toMinutes } from "../lib/time";
-import type { BlockLink, Goal, LinkActionType, ScheduleBlock } from "../lib/types";
+import { WEEKDAY_SHORT, addDays, toMinutes, weekStart, weekdayIndex } from "../lib/time";
+import type { BlockLink, Goal, LinkActionType, Recurrence, ScheduleBlock } from "../lib/types";
 import { LINK_ICONS } from "./LinkChips";
 
 export interface BlockEditorProps {
@@ -22,6 +22,125 @@ const BTN =
   "rounded border border-line-strong bg-surface-2 px-2 py-1 text-xs text-fg-muted hover:text-fg disabled:opacity-50";
 
 const TYPES: LinkActionType[] = ["uri", "shell", "obsidian"];
+
+const RECURRENCES: { value: Recurrence; label: string }[] = [
+  { value: "daily", label: "Every day" },
+  { value: "weekdays", label: "Weekdays (Mon–Fri)" },
+  { value: "weekly", label: "Weekly" },
+  { value: "custom", label: "Custom days" },
+];
+
+/** "Make recurring": turns the block into a template and fills the rest of its week. */
+function RecurringForm({ block, onDone, onError }: { block: ScheduleBlock; onDone: () => Promise<void>; onError: (m: string) => void }) {
+  const ownDay = weekdayIndex(block.date);
+  const [open, setOpen] = useState(false);
+  const [recurrence, setRecurrence] = useState<Recurrence>("weekdays");
+  const [days, setDays] = useState<Set<number>>(() => new Set([ownDay]));
+  const [busy, setBusy] = useState(false);
+
+  if (block.template_id) {
+    return (
+      <div className="flex items-center gap-1.5 border-t border-line pt-2 text-fg-muted">
+        <span aria-hidden>↻</span>
+        <span>Recurring block · pause or delete the series in Settings → General</span>
+      </div>
+    );
+  }
+  if (!open) {
+    return (
+      <div className="border-t border-line pt-2">
+        <button type="button" className={BTN} onClick={() => setOpen(true)}>
+          ↻ Make recurring
+        </button>
+      </div>
+    );
+  }
+
+  const create = async () => {
+    if (recurrence === "custom" && days.size === 0) {
+      onError("Pick at least one day.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const t = await api.createBlockTemplate({
+        task_name: block.task_name,
+        goal_id: block.goal_id,
+        milestone_id: block.milestone_id,
+        start_time: block.start_time,
+        end_time: block.end_time,
+        recurrence,
+        days_of_week:
+          recurrence === "weekly"
+            ? String(ownDay)
+            : recurrence === "custom"
+              ? [...days].sort((a, b) => a - b).join(",")
+              : null,
+      });
+      // This block becomes the series' instance for its own date (so it is not duplicated).
+      await api.updateBlock(block.id, { template_id: t.id });
+      const mon = weekStart(block.date);
+      await api.generateRecurringBlocks(mon, addDays(mon, 6));
+      announceDataChanged();
+      await onDone();
+    } catch (e) {
+      onError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-line pt-2">
+      <div className="text-[10px] uppercase tracking-wider text-fg-dim">Repeat</div>
+      <select className={FIELD} value={recurrence} onChange={(e) => setRecurrence(e.target.value as Recurrence)}>
+        {RECURRENCES.map((r) => (
+          <option key={r.value} value={r.value}>
+            {r.value === "weekly" ? `Weekly on ${WEEKDAY_SHORT[ownDay]}` : r.label}
+          </option>
+        ))}
+      </select>
+      {recurrence === "custom" && (
+        <div className="flex gap-1">
+          {WEEKDAY_SHORT.map((d, i) => {
+            const on = days.has(i);
+            return (
+              <button
+                key={d}
+                type="button"
+                aria-pressed={on}
+                onClick={() =>
+                  setDays((cur) => {
+                    const next = new Set(cur);
+                    if (next.has(i)) next.delete(i);
+                    else next.add(i);
+                    return next;
+                  })
+                }
+                className={`flex-1 rounded border px-0 py-0.5 text-[11px] transition-colors duration-150 ${
+                  on ? "border-cyan-600 bg-cyan-950 text-cyan-300" : "border-line-strong text-fg-muted hover:bg-surface-3"
+                }`}
+              >
+                {d.slice(0, 2)}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <div className="text-fg-dim">
+        {block.start_time}–{block.end_time} · new copies start today and are created as you browse weeks.
+      </div>
+      <div className="flex justify-end gap-1">
+        <button type="button" className={BTN} onClick={() => setOpen(false)}>
+          Cancel
+        </button>
+        <button type="button" className={BTN} disabled={busy} onClick={() => void create()}>
+          {busy ? "Creating…" : "Create series"}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 interface LinkFormProps {
   initial?: BlockLink;
@@ -262,6 +381,14 @@ export const BlockEditor = forwardRef<HTMLDivElement, BlockEditorProps>(function
           }
         />
       </div>
+
+      <RecurringForm
+        block={block}
+        onError={onError}
+        onDone={async () => {
+          await onChanged();
+        }}
+      />
 
       {error && <div className="text-danger">{error}</div>}
       <div className="flex items-center justify-between border-t border-line pt-2">

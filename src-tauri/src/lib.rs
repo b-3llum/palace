@@ -1,10 +1,13 @@
 mod ai_assist;
 mod ai_bridge;
+mod analytics;
 mod crud;
+mod data_io;
 mod db;
 mod deploy;
 mod focus;
 mod models;
+mod notify;
 mod settings;
 mod sync;
 
@@ -14,6 +17,8 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -22,6 +27,7 @@ pub fn run() {
                 .build(),
         )
         .manage(focus::FocusState::default())
+        .manage(notify::Notifier::default())
         .setup(|app| {
             // PALACE_DATA_DIR keeps the database and settings in another folder
             // (demos, screenshots, testing without touching real data).
@@ -44,6 +50,7 @@ pub fn run() {
             app.manage(settings::SettingsStore::load(config_dir.join("settings.json")));
 
             focus::register_focus_shortcut(app.handle());
+            notify::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -75,6 +82,21 @@ pub fn run() {
             crud::list_links,
             crud::get_link,
             crud::get_links_for_date,
+            // recurring block templates
+            crud::create_block_template,
+            crud::update_block_template,
+            crud::delete_block_template,
+            crud::list_block_templates,
+            crud::generate_recurring_blocks,
+            // analytics
+            analytics::get_analytics,
+            // notifications
+            notify::schedule_notification,
+            // export / import
+            data_io::export_data,
+            data_io::import_data,
+            data_io::export_data_to_file,
+            data_io::read_import_file,
             // settings
             settings::get_settings,
             settings::save_settings,

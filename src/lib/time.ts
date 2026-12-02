@@ -32,6 +32,35 @@ export function addDays(date: string, delta: number): string {
   return isoDate(new Date(y, m - 1, d + delta));
 }
 
+/** Weekday index with Monday = 0 … Sunday = 6 (matches block_templates.days_of_week). */
+export function weekdayIndex(date: string): number {
+  const [y, m, d] = date.split("-").map(Number);
+  return (new Date(y, m - 1, d).getDay() + 6) % 7;
+}
+
+/** Monday of the week containing `date`. */
+export function weekStart(date: string): string {
+  return addDays(date, -weekdayIndex(date));
+}
+
+/** The 7 dates (Mon–Sun) of the week containing `date`. */
+export function weekDates(date: string): string[] {
+  const mon = weekStart(date);
+  return Array.from({ length: 7 }, (_, i) => addDays(mon, i));
+}
+
+export const WEEKDAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/** "Nov 30 – Dec 6" for the week containing `date`. */
+export function weekRangeLabel(date: string): string {
+  const days = weekDates(date);
+  const fmt = (d: string) => {
+    const [y, m, day] = d.split("-").map(Number);
+    return new Date(y, m - 1, day).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  };
+  return `${fmt(days[0])} – ${fmt(days[6])}`;
+}
+
 export function nowMinutes(d: Date = new Date()): number {
   return d.getHours() * 60 + d.getMinutes();
 }

@@ -22,6 +22,8 @@ pub struct Settings {
     pub sync_enabled: bool,
     /// Optional absolute path to the `claude` CLI. Empty = search PATH.
     pub claude_path: String,
+    /// Model alias passed as `--model` ("opus", "sonnet"). "default" or empty = no flag.
+    pub claude_model: String,
     /// Timeout for each `claude` invocation.
     pub ai_timeout_secs: u64,
     /// Global shortcut that toggles focus mode from anywhere.
@@ -37,6 +39,10 @@ pub struct Settings {
     pub sync_interval_secs: u64,
     /// Last-used values of Settings → Server Deploy.
     pub deploy: DeployConfig,
+    /// System notification shortly before each of today's blocks starts.
+    pub notifications_enabled: bool,
+    /// Minutes before a block starts to notify (the UI offers 5, 10, 15, 30).
+    pub notification_lead_minutes: u32,
 }
 
 impl Default for Settings {
@@ -47,12 +53,15 @@ impl Default for Settings {
             sync_token: String::new(),
             sync_enabled: false,
             claude_path: String::new(),
+            claude_model: "default".into(),
             ai_timeout_secs: 30,
             focus_shortcut: "Ctrl+Alt+F".into(),
             focus_mode: "workspace".into(),
             focus_workspace_monitor: String::new(),
             sync_interval_secs: 60,
             deploy: DeployConfig::default(),
+            notifications_enabled: false,
+            notification_lead_minutes: 10,
         }
     }
 }

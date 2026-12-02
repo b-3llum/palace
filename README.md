@@ -19,7 +19,12 @@
 
 ## Features
 
-- **Day timeline**: drag out time blocks from 06:00 to 23:00, colored by goal category, with a live "now" line.
+- **Day timeline**: drag out time blocks from 06:00 to 23:00, colored by goal category, with a live "now" line. Drag a block's body to move it, its edges to resize it. Overlaps are allowed but flagged with a warning.
+- **Week view**: switch between Day and Week above the timeline. Click a day or a block to jump into that day.
+- **Recurring blocks**: open a block and choose **↻ Make recurring** (every day, weekdays, weekly or custom days). Manage series in **Settings → General**.
+- **Analytics**: press `D` for weekly hours by category, daily completion rate and this week's progress per goal.
+- **Reminders**: optional system notification 5–30 minutes before a block starts.
+- **Export / import**: back up everything to one JSON file and import it on another machine.
 - **Goals and milestones**: set a weekly hour target for each goal, break it into milestones, and drag milestones onto the timeline.
 - **AI planning**: describe what you want in plain language. Claude proposes goals, milestones and blocks, and nothing changes until you apply them.
 - **Focus mode**: a clock with your current task covers every screen except the one you work on. You can also lock every screen.
@@ -34,7 +39,7 @@
 
 Press `A` or click **✦ AI**. The **Plan** tab sees your goals, open milestones and the next 7 days. The other tabs break a goal into milestones, schedule unscheduled work, and write a daily review.
 
-Requires the [Claude Code CLI](https://docs.claude.com/en/docs/claude-code) (`claude`) to be installed and signed in.
+Requires the [Claude Code CLI](https://docs.claude.com/en/docs/claude-code) (`claude`) to be installed and signed in. Pick the model (CLI default, Opus or Sonnet) in **Settings → General**.
 
 ### Focus mode
 

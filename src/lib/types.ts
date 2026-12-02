@@ -55,6 +55,13 @@ export interface ScheduleBlock {
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
+  /** Recurring template this block was generated from; null = one-off. */
+  template_id: string | null;
+}
+/** create_block / update_block result: the row plus a non-fatal overlap warning. */
+export interface BlockMutation extends ScheduleBlock {
+  /** e.g. "Overlaps with: Standup". Only set on create, or when an update moved the block. */
+  warning: string | null;
 }
 export interface NewBlock {
   id?: string;
@@ -66,8 +73,9 @@ export interface NewBlock {
   task_name: string;
   completed?: boolean;
   reflection_notes?: string | null;
+  template_id?: string | null;
 }
-/** Omitted = unchanged; `null` = clear the field (goal_id, milestone_id, reflection_notes). */
+/** Omitted = unchanged; `null` = clear the field (goal_id, milestone_id, reflection_notes, template_id). */
 export interface BlockPatch {
   date?: string;
   start_time?: string;
@@ -77,7 +85,43 @@ export interface BlockPatch {
   task_name?: string;
   completed?: boolean;
   reflection_notes?: string | null;
+  template_id?: string | null;
 }
+
+export type Recurrence = "daily" | "weekdays" | "weekly" | "custom";
+
+export interface BlockTemplate {
+  id: string;
+  task_name: string;
+  goal_id: string | null;
+  milestone_id: string | null;
+  start_time: string; // HH:MM
+  end_time: string; // HH:MM
+  recurrence: Recurrence;
+  /** Comma-separated weekdays, Mon=0 … Sun=6 (custom; weekly stores its one day). */
+  days_of_week: string | null;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+export interface NewTemplate {
+  id?: string;
+  task_name: string;
+  goal_id?: string | null;
+  milestone_id?: string | null;
+  start_time: string;
+  end_time: string;
+  recurrence: Recurrence;
+  days_of_week?: string | null;
+  active?: boolean;
+}
+export type TemplatePatch = Partial<
+  Pick<
+    BlockTemplate,
+    "task_name" | "goal_id" | "milestone_id" | "start_time" | "end_time" | "recurrence" | "days_of_week" | "active"
+  >
+>;
 
 export interface BlockLink {
   id: string;
@@ -104,6 +148,8 @@ export interface Settings {
   sync_token: string;
   sync_enabled: boolean;
   claude_path: string;
+  /** "default" (no --model flag), "opus" or "sonnet". */
+  claude_model: string;
   ai_timeout_secs: number;
   focus_shortcut: string;
   /** Default focus layout. */
@@ -112,6 +158,10 @@ export interface Settings {
   focus_workspace_monitor: string;
   sync_interval_secs: number;
   deploy: DeployConfig;
+  /** System notification shortly before each of today's blocks starts. */
+  notifications_enabled: boolean;
+  /** Minutes of lead time (5, 10, 15 or 30). */
+  notification_lead_minutes: number;
 }
 
 /** Last-used values of Settings → Server Deploy (the secret lives in `sync_token`). */
@@ -170,6 +220,8 @@ export interface ClaudeStatus {
   available: boolean;
   path: string | null;
   message: string;
+  /** Model passed to the CLI; "default" = the CLI's own default. */
+  model: string;
 }
 
 export interface SyncStatus {
@@ -229,4 +281,63 @@ export interface AssistResponse {
 export interface ChatTurn {
   role: "user" | "assistant";
   content: string;
+}
+
+// ---- analytics ----
+
+export interface WeeklyHours {
+  /** Monday of the week, YYYY-MM-DD. */
+  week: string;
+  /** Normalized (lowercase) category; blocks without a goal are "general". */
+  category: string;
+  hours: number;
+  completed_hours: number;
+}
+
+export interface DailyCompletion {
+  date: string;
+  completed: number;
+  total: number;
+}
+
+export interface GoalProgress {
+  goal_id: string;
+  title: string;
+  category: string;
+  /** Completed hours in `progress_week`. */
+  actual_hours: number;
+  /** All scheduled hours in `progress_week`. */
+  scheduled_hours: number;
+  target_hours: number;
+}
+
+export interface Analytics {
+  from_date: string;
+  to_date: string;
+  /** Monday of the week goal_progress covers (the week containing to_date). */
+  progress_week: string;
+  weekly_hours: WeeklyHours[];
+  daily_completion: DailyCompletion[];
+  goal_progress: GoalProgress[];
+}
+
+// ---- export / import ----
+
+export interface PalaceExport {
+  format: "palace-export";
+  version: number;
+  exported_at: string;
+  goals: Goal[];
+  milestones: Milestone[];
+  block_templates: BlockTemplate[];
+  schedule_blocks: ScheduleBlock[];
+  block_links: BlockLink[];
+}
+
+export interface ImportResult {
+  inserted: Record<string, number>;
+  skipped: Record<string, number>;
+  /** References to rows missing from both the file and the database that were cleared. */
+  detached: number;
+  errors: string[];
 }

@@ -128,10 +128,13 @@ pub struct ScheduleBlock {
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
+    /// Recurring template this block was generated from (None = one-off block).
+    #[serde(default)]
+    pub template_id: Option<String>,
 }
 
 pub const BLOCK_COLS: &str = "id, date, start_time, end_time, goal_id, milestone_id, task_name, \
-     completed, reflection_notes, created_at, updated_at, deleted_at";
+     completed, reflection_notes, created_at, updated_at, deleted_at, template_id";
 
 impl ScheduleBlock {
     pub fn from_row(r: &Row) -> rusqlite::Result<Self> {
@@ -148,8 +151,20 @@ impl ScheduleBlock {
             created_at: r.get(9)?,
             updated_at: r.get(10)?,
             deleted_at: r.get(11)?,
+            template_id: r.get(12)?,
         })
     }
+}
+
+/// Result of create_block / update_block: the row plus a non-fatal overlap warning.
+/// Flattened, so the frontend keeps treating it as a ScheduleBlock.
+#[derive(Debug, Clone, Serialize)]
+pub struct BlockMutation {
+    #[serde(flatten)]
+    pub block: ScheduleBlock,
+    /// e.g. "Overlaps with: Standup, Review". None when the block overlaps
+    /// nothing, or when an update did not change the block's date or times.
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +178,7 @@ pub struct NewBlock {
     pub task_name: String,
     pub completed: Option<bool>,
     pub reflection_notes: Option<String>,
+    pub template_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -178,6 +194,79 @@ pub struct BlockPatch {
     pub completed: Option<bool>,
     #[serde(default, deserialize_with = "double_opt")]
     pub reflection_notes: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_opt")]
+    pub template_id: Option<Option<String>>,
+}
+
+// ---------------- recurring block templates ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockTemplate {
+    pub id: String,
+    pub task_name: String,
+    pub goal_id: Option<String>,
+    pub milestone_id: Option<String>,
+    pub start_time: String,
+    pub end_time: String,
+    /// daily | weekdays | weekly | custom
+    pub recurrence: String,
+    /// Comma-separated weekdays, Mon=0 … Sun=6. Required for custom; weekly
+    /// stores its single weekday here.
+    pub days_of_week: Option<String>,
+    pub active: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+pub const TEMPLATE_COLS: &str = "id, task_name, goal_id, milestone_id, start_time, end_time, \
+     recurrence, days_of_week, active, created_at, updated_at, deleted_at";
+
+impl BlockTemplate {
+    pub fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(BlockTemplate {
+            id: r.get(0)?,
+            task_name: r.get(1)?,
+            goal_id: r.get(2)?,
+            milestone_id: r.get(3)?,
+            start_time: r.get(4)?,
+            end_time: r.get(5)?,
+            recurrence: r.get(6)?,
+            days_of_week: r.get(7)?,
+            active: r.get::<_, i64>(8)? != 0,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+            deleted_at: r.get(11)?,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewTemplate {
+    pub id: Option<String>,
+    pub task_name: String,
+    pub goal_id: Option<String>,
+    pub milestone_id: Option<String>,
+    pub start_time: String,
+    pub end_time: String,
+    pub recurrence: String,
+    pub days_of_week: Option<String>,
+    pub active: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TemplatePatch {
+    pub task_name: Option<String>,
+    #[serde(default, deserialize_with = "double_opt")]
+    pub goal_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_opt")]
+    pub milestone_id: Option<Option<String>>,
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
+    pub recurrence: Option<String>,
+    #[serde(default, deserialize_with = "double_opt")]
+    pub days_of_week: Option<Option<String>>,
+    pub active: Option<bool>,
 }
 
 // ---------------- block links ----------------

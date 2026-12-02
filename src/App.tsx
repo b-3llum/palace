@@ -1,24 +1,37 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, errorMessage, FOCUS_EVENT } from "./lib/api";
+import { announceDataChanged, api, errorMessage, FOCUS_EVENT, WARNING_EVENT } from "./lib/api";
 import type { FocusStatus, Goal } from "./lib/types";
-import { addDays, durationLabel, isoDate } from "./lib/time";
+import { addDays, durationLabel, isoDate, weekStart } from "./lib/time";
 import { usePalaceData } from "./hooks/usePalaceData";
 import { useSyncEngine } from "./hooks/useSyncEngine";
 import { useSettings } from "./hooks/useSettings";
 import { TimeBlockMatrix } from "./components/TimeBlockMatrix";
+import type { MatrixView } from "./components/TimeBlockMatrix";
 import { GoalDrawer } from "./components/GoalDrawer";
 import { Scratchpad } from "./components/Scratchpad";
 import { Settings } from "./components/Settings";
+import { Analytics } from "./components/Analytics";
 import { formatElapsed } from "./lib/time";
 import { usePersistentSize } from "./components/ResizeHandle";
+import { AiPanel } from "./components/AiPanel";
 
 const maxDrawerWidth = () => Math.max(320, Math.round(window.innerWidth * 0.6));
-import { AiPanel } from "./components/AiPanel";
+
+type ToastKind = "error" | "warn";
 
 interface Toast {
   id: number;
   message: string;
+  kind: ToastKind;
+}
+
+function initialMatrixView(): MatrixView {
+  try {
+    return localStorage.getItem("matrix-view") === "week" ? "week" : "day";
+  } catch {
+    return "day";
+  }
 }
 
 function isTypingTarget(t: EventTarget | null): boolean {
@@ -47,14 +60,58 @@ export default function App() {
   const settingsOpen = view === "settings";
   const [aiOpen, setAiOpen] = useState(false);
   const [aiGoal, setAiGoal] = useState<Goal | null>(null);
+  const [analyticsOpen, setAnalyticsOpen] = useState(false);
+  const [matrixView, setMatrixViewState] = useState<MatrixView>(initialMatrixView);
+  const [focusBlockId, setFocusBlockId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const sync = useSyncEngine(settings);
 
-  const notify = useCallback((message: string) => {
-    const id = Date.now() + Math.random();
-    setToasts((t) => [...t.slice(-3), { id, message }]);
-    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 6000);
+  const setMatrixView = useCallback((v: MatrixView) => {
+    setMatrixViewState(v);
+    try {
+      localStorage.setItem("matrix-view", v);
+    } catch {
+      /* ignore */
+    }
   }, []);
+
+  const openDay = useCallback(
+    (d: string, blockId?: string) => {
+      setDate(d);
+      setFocusBlockId(blockId ?? null);
+      setMatrixView("day");
+    },
+    [setMatrixView],
+  );
+  const clearFocusBlock = useCallback(() => setFocusBlockId(null), []);
+
+  const notify = useCallback((message: string, kind: ToastKind = "error") => {
+    const id = Date.now() + Math.random();
+    setToasts((t) => [...t.slice(-3), { id, message, kind }]);
+    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "warn" ? 4000 : 6000);
+  }, []);
+
+  // Non-fatal warnings from the API layer (e.g. a block now overlaps another).
+  useEffect(() => {
+    const onWarn = (e: Event) => notify((e as CustomEvent<string>).detail, "warn");
+    window.addEventListener(WARNING_EVENT, onWarn);
+    return () => window.removeEventListener(WARNING_EVENT, onWarn);
+  }, [notify]);
+
+  // Fill in recurring blocks for the visible week (on start-up and whenever the week changes).
+  const weekFrom = weekStart(date);
+  useEffect(() => {
+    let alive = true;
+    api
+      .generateRecurringBlocks(weekFrom, addDays(weekFrom, 6))
+      .then((created) => {
+        if (alive && created.length > 0) announceDataChanged();
+      })
+      .catch((e) => alive && notify(`Could not create recurring blocks: ${errorMessage(e)}`));
+    return () => {
+      alive = false;
+    };
+  }, [weekFrom, notify]);
 
   // Initial settings + focus state; follow backend focus events.
   useEffect(() => {
@@ -91,13 +148,19 @@ export default function App() {
     api.exitFocus().catch((e) => notify(`Could not exit focus: ${errorMessage(e)}`));
   }, [notify]);
 
-  // In-app: F = focus (default mode), Shift+F = lock all screens.
+  // In-app: F = focus (default mode), Shift+F = lock all screens, A = AI, D = analytics dashboard.
   // The global shortcut (default Ctrl+Alt+F) toggles from anywhere.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (focus.active || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
       if (isTypingTarget(e.target)) return;
       if (settingsOpen || aiOpen) return;
+      if ((e.key === "d" || e.key === "D") && !e.shiftKey) {
+        e.preventDefault();
+        setAnalyticsOpen((o) => !o);
+        return;
+      }
+      if (analyticsOpen) return;
       if (e.key === "f" || e.key === "F") {
         e.preventDefault();
         enterFocus(e.shiftKey ? true : undefined);
@@ -110,7 +173,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [focus.active, settingsOpen, aiOpen, enterFocus]);
+  }, [focus.active, settingsOpen, aiOpen, analyticsOpen, enterFocus]);
 
   const completed = data.blocks.filter((b) => b.completed).length;
   const scheduledMinutes = data.blocks.reduce((sum, b) => {
@@ -184,11 +247,22 @@ export default function App() {
               <HeaderButton
                 onClick={() => {
                   setAiGoal(null);
+                  setAnalyticsOpen(false);
                   setAiOpen(true);
                 }}
                 title="AI: plan, decompose, schedule, review (A)"
               >
                 ✦ AI
+              </HeaderButton>
+              <HeaderButton
+                onClick={() => {
+                  setAiOpen(false);
+                  setAnalyticsOpen((o) => !o);
+                }}
+                title="Analytics dashboard (D)"
+                active={analyticsOpen}
+              >
+                ▥ Stats
               </HeaderButton>
               <HeaderButton onClick={() => setDrawerOpen((o) => !o)} title="Toggle goal drawer" active={drawerOpen}>
                  Goals
@@ -245,6 +319,12 @@ export default function App() {
                   goals={data.goals}
                   onChanged={data.reload}
                   onError={notify}
+                  view={matrixView}
+                  onViewChange={setMatrixView}
+                  onDateChange={setDate}
+                  onOpenDay={openDay}
+                  focusBlockId={focusBlockId}
+                  onFocusHandled={clearFocusBlock}
                 />
               )}
             </section>
@@ -260,6 +340,7 @@ export default function App() {
               onChanged={data.reload}
               onError={notify}
               onDecompose={(g) => {
+                setAnalyticsOpen(false);
                 setAiGoal(g);
                 setAiOpen(true);
               }}
@@ -271,6 +352,12 @@ export default function App() {
               goals={data.goals}
               initialGoal={aiGoal}
               onChanged={data.reload}
+              onError={notify}
+            />
+            <Analytics
+              open={analyticsOpen}
+              onClose={() => setAnalyticsOpen(false)}
+              goals={data.goals}
               onError={notify}
             />
           </main>
@@ -288,10 +375,12 @@ export default function App() {
         {toasts.map((t) => (
           <div
             key={t.id}
-            className="pointer-events-auto max-w-md rounded border border-red-500/30 bg-zinc-900 px-3 py-2 text-[12px] text-zinc-300 shadow-lg"
+            className={`pointer-events-auto max-w-md rounded-lg border bg-zinc-900 px-3 py-2 text-[12px] text-zinc-300 shadow-lg ${
+              t.kind === "warn" ? "border-amber-500/40" : "border-red-500/30"
+            }`}
             onClick={() => setToasts((all) => all.filter((x) => x.id !== t.id))}
           >
-            <span className="text-red-400">✕ </span>
+            {t.kind === "warn" ? <span className="text-amber-400">⚠ </span> : <span className="text-red-400">✕ </span>}
             {t.message}
           </div>
         ))}

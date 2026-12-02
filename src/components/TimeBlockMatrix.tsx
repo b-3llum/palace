@@ -3,21 +3,27 @@ import type { JSX, PointerEvent as ReactPointerEvent } from "react";
 import { api, errorMessage } from "../lib/api";
 import { categoryColor, withAlpha } from "../lib/colors";
 import { isMilestoneDrag, readMilestoneDrag } from "../lib/dnd";
+import { PX_PER_MIN, SLOT_COUNT, SLOT_PX, TOTAL_PX, clamp, layoutColumns, slotStart, yOf } from "../lib/grid";
 import {
   DAY_END_MIN,
   DAY_START_MIN,
   SLOT_MIN,
   SNAP_MIN,
+  addDays,
   durationLabel,
   isoDate,
   nowMinutes,
   snap,
   toHHMM,
   toMinutes,
+  weekRangeLabel,
 } from "../lib/time";
 import type { BlockLink, Goal, ScheduleBlock } from "../lib/types";
 import { BlockEditor } from "./BlockEditor";
 import { LinkChips } from "./LinkChips";
+import { WeekView } from "./WeekView";
+
+export type MatrixView = "day" | "week";
 
 export interface TimeBlockMatrixProps {
   date: string;
@@ -26,49 +32,21 @@ export interface TimeBlockMatrixProps {
   goals: Goal[];
   onChanged: () => void | Promise<void>;
   onError: (message: string) => void;
+  view: MatrixView;
+  onViewChange: (view: MatrixView) => void;
+  /** Change the selected date (week navigation). */
+  onDateChange: (date: string) => void;
+  /** Week view → day view for `date`, scrolling to `blockId` if given. */
+  onOpenDay: (date: string, blockId?: string) => void;
+  /** Day view scrolls to (and briefly highlights) this block once it is loaded. */
+  focusBlockId?: string | null;
+  onFocusHandled?: () => void;
 }
 
-const SLOT_PX = 34;
-const PX_PER_MIN = SLOT_PX / SLOT_MIN;
-const SLOT_COUNT = (DAY_END_MIN - DAY_START_MIN) / SLOT_MIN;
-const TOTAL_PX = SLOT_COUNT * SLOT_PX;
 const POPOVER_W = 320;
-
-const yOf = (min: number) => (min - DAY_START_MIN) * PX_PER_MIN;
-const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-
-interface Placement {
-  col: number;
-  cols: number;
-}
-
-/** Interval-graph column assignment: overlapping clusters share columns side by side. */
-function layoutColumns(items: { id: string; s: number; e: number }[]): Map<string, Placement> {
-  const sorted = [...items].sort((a, b) => a.s - b.s || b.e - a.e);
-  const out = new Map<string, Placement>();
-  let cluster: { id: string; col: number }[] = [];
-  let colEnds: number[] = [];
-  let clusterEnd = -Infinity;
-  const flush = () => {
-    for (const m of cluster) out.set(m.id, { col: m.col, cols: colEnds.length });
-    cluster = [];
-    colEnds = [];
-  };
-  for (const it of sorted) {
-    if (it.s >= clusterEnd) flush();
-    let col = colEnds.findIndex((end) => end <= it.s);
-    if (col === -1) {
-      col = colEnds.length;
-      colEnds.push(it.e);
-    } else {
-      colEnds[col] = it.e;
-    }
-    cluster.push({ id: it.id, col });
-    clusterEnd = cluster.length === 1 ? it.e : Math.max(clusterEnd, it.e);
-  }
-  flush();
-  return out;
-}
+/** Hold this long (or move a few px) on a card body to start moving it. */
+const LONG_PRESS_MS = 200;
+const DRAG_SLOP_PX = 4;
 
 interface Preview {
   id: string;
@@ -76,17 +54,100 @@ interface Preview {
   end: number;
 }
 
-export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError }: TimeBlockMatrixProps): JSX.Element {
+export function TimeBlockMatrix(props: TimeBlockMatrixProps): JSX.Element {
+  const { date, view, onViewChange, onDateChange, goals, onError } = props;
+  const isToday = date === isoDate();
+  const segBtn = (v: MatrixView, label: string) => (
+    <button
+      type="button"
+      onClick={() => onViewChange(v)}
+      aria-pressed={view === v}
+      className={`px-2.5 py-0.5 text-[12px] transition-colors duration-150 ${
+        view === v ? "bg-zinc-700 text-zinc-100" : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+      }`}
+    >
+      {label}
+    </button>
+  );
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-zinc-800 bg-zinc-950 px-3">
+        <div className="flex overflow-hidden rounded-lg border border-zinc-700" role="group" aria-label="Schedule view">
+          {segBtn("day", "Day")}
+          {segBtn("week", "Week")}
+        </div>
+        {view === "week" && (
+          <>
+            <button
+              type="button"
+              title="Previous week"
+              onClick={() => onDateChange(addDays(date, -7))}
+              className="rounded px-2 py-0.5 text-[13px] text-zinc-400 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-200"
+            >
+              ‹
+            </button>
+            <button
+              type="button"
+              title="Next week"
+              onClick={() => onDateChange(addDays(date, 7))}
+              className="rounded px-2 py-0.5 text-[13px] text-zinc-400 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-200"
+            >
+              ›
+            </button>
+            <button
+              type="button"
+              disabled={isToday}
+              onClick={() => onDateChange(isoDate())}
+              className="rounded px-1.5 py-0.5 text-[12px] text-cyan-400 transition-colors duration-150 hover:bg-zinc-800 disabled:text-zinc-600 disabled:hover:bg-transparent"
+            >
+              Today
+            </button>
+            <span className="ml-1 text-[13px] text-zinc-300">{weekRangeLabel(date)}</span>
+          </>
+        )}
+        <span className="ml-auto text-[12px] text-zinc-600">
+          {view === "week" ? "Click a day or block to open it" : "Drag a block to move it · edges resize"}
+        </span>
+      </div>
+      {view === "week" ? (
+        <WeekView
+          date={date}
+          goals={goals}
+          onError={onError}
+          onOpenDay={props.onOpenDay}
+        />
+      ) : (
+        <DayGrid {...props} />
+      )}
+    </div>
+  );
+}
+
+function DayGrid({
+  date,
+  blocks,
+  links,
+  goals,
+  onChanged,
+  onError,
+  focusBlockId,
+  onFocusHandled,
+}: TimeBlockMatrixProps): JSX.Element {
   const scrollRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const closedAt = useRef(0);
   const previewRef = useRef<Preview | null>(null);
+  const ghostRef = useRef<Preview | null>(null);
+  /** A move just ended on this card; swallow the click that follows the pointerup. */
+  const suppressClick = useRef<{ id: string; until: number } | null>(null);
 
   const [now, setNow] = useState(() => nowMinutes());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [dropSlot, setDropSlot] = useState<number | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [ghost, setGhost] = useState<Preview | null>(null);
+  const [flashId, setFlashId] = useState<string | null>(null);
   const [gridW, setGridW] = useState(600);
 
   const isToday = date === isoDate();
@@ -104,6 +165,23 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
     const target = isToday ? nowMinutes() : DAY_START_MIN + 60;
     el.scrollTop = Math.max(0, yOf(clamp(target, DAY_START_MIN, DAY_END_MIN)) - el.clientHeight / 3);
   }, [date, isToday]);
+
+  // scroll to a block opened from the week view (runs after the initial scroll, and again once blocks load)
+  useLayoutEffect(() => {
+    if (!focusBlockId) return;
+    const b = blocks.find((x) => x.id === focusBlockId);
+    const el = scrollRef.current;
+    if (!b || !el) return;
+    el.scrollTop = Math.max(0, yOf(toMinutes(b.start_time)) - el.clientHeight / 3);
+    setFlashId(b.id);
+    onFocusHandled?.();
+  }, [focusBlockId, blocks, onFocusHandled]);
+
+  useEffect(() => {
+    if (!flashId) return;
+    const t = window.setTimeout(() => setFlashId(null), 1500);
+    return () => window.clearTimeout(t);
+  }, [flashId]);
 
   // grid width for popover placement
   useLayoutEffect(() => {
@@ -181,8 +259,6 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
       return false;
     }
   };
-
-  const slotStart = (i: number) => DAY_START_MIN + i * SLOT_MIN;
 
   const createAtSlot = async (i: number) => {
     if (Date.now() - closedAt.current < 400) return; // click only dismissed an open editor
@@ -266,6 +342,88 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
     el.addEventListener("pointercancel", cancel);
   };
 
+  // ---- move (body drag) ----
+  // pointerdown on the card body arms a move. It starts after LONG_PRESS_MS or
+  // once the pointer travels DRAG_SLOP_PX; releasing before either is a plain
+  // click (opens the editor). Edge handles stop propagation, so resize is unaffected.
+  const startMove = (e: ReactPointerEvent<HTMLDivElement>, b: ScheduleBlock) => {
+    if (e.button !== 0 || previewRef.current || ghostRef.current) return;
+    if ((e.target as Element).closest("button, a, input, select, textarea")) return;
+    const pid = e.pointerId;
+    const x0 = e.clientX;
+    const y0 = e.clientY;
+    const os = toMinutes(b.start_time);
+    const oe = toMinutes(b.end_time);
+    const dur = oe - os;
+    let active = false;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+
+    const activate = () => {
+      if (active) return;
+      active = true;
+      const g: Preview = { id: b.id, start: os, end: oe };
+      ghostRef.current = g;
+      setGhost(g);
+      document.body.style.cursor = "grabbing";
+      document.body.style.userSelect = "none";
+    };
+    const timer = window.setTimeout(activate, LONG_PRESS_MS);
+
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pid) return;
+      if (!active) {
+        if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < DRAG_SLOP_PX) return;
+        window.clearTimeout(timer);
+        activate();
+      }
+      const start = clamp(snap(os + (ev.clientY - y0) / PX_PER_MIN), DAY_START_MIN, Math.max(DAY_START_MIN, DAY_END_MIN - dur));
+      if (ghostRef.current?.start === start) return;
+      const g: Preview = { id: b.id, start, end: start + dur };
+      ghostRef.current = g;
+      setGhost(g);
+    };
+    const finish = async (ev: PointerEvent, commit: boolean) => {
+      if (ev.pointerId !== pid) return;
+      window.clearTimeout(timer);
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      if (!active) return; // a click: the card's onClick opens the editor
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      const g = ghostRef.current;
+      if (g && g.start !== os) {
+        suppressClick.current = { id: b.id, until: Date.now() + 400 };
+        if (commit) {
+          await mutate(() => api.updateBlock(b.id, { start_time: toHHMM(g.start), end_time: toHHMM(g.end) }));
+        }
+      }
+      ghostRef.current = null;
+      setGhost(null);
+    };
+    const up = (ev: PointerEvent) => void finish(ev, true);
+    const cancel = (ev: PointerEvent) => void finish(ev, false);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+  };
+
+  // Esc while moving: snap the ghost back (the release then commits nothing).
+  useEffect(() => {
+    if (!ghost) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !ghostRef.current) return;
+      const b = blocks.find((x) => x.id === ghostRef.current?.id);
+      if (!b) return;
+      const g = { id: b.id, start: toMinutes(b.start_time), end: toMinutes(b.end_time) };
+      ghostRef.current = g;
+      setGhost(g);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [ghost, blocks]);
+
   const editing = editingId ? blocks.find((b) => b.id === editingId) ?? null : null;
 
   const popoverStyle = (b: ScheduleBlock) => {
@@ -282,7 +440,7 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
   };
 
   return (
-    <div ref={scrollRef} className="relative h-full overflow-y-auto overflow-x-hidden bg-surface-0 text-fg">
+    <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-surface-0 text-fg">
       <div className="relative flex" style={{ height: TOTAL_PX }}>
         {/* gutter */}
         <div className="relative w-10 shrink-0">
@@ -353,14 +511,27 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
               const startHM = toHHMM(s);
               const endHM = toHHMM(e);
               const dragging = preview?.id === b.id;
+              const moving = ghost?.id === b.id;
               return (
                 <div
                   key={b.id}
                   data-block-card
-                  onClick={() => setEditingId((cur) => (cur === b.id ? null : b.id))}
-                  className={`pointer-events-auto absolute cursor-pointer overflow-hidden rounded-sm border-l-[3px] px-2 text-[12px] leading-5 transition-[opacity,box-shadow] duration-150 ease-out ${
-                    dragging || editingId === b.id ? "z-10 ring-1 ring-cyan-500/50" : "z-[5]"
-                  } ${b.completed ? "opacity-60" : ""}`}
+                  onPointerDown={(ev) => startMove(ev, b)}
+                  onClick={() => {
+                    const sc = suppressClick.current;
+                    if (sc && sc.id === b.id && Date.now() < sc.until) {
+                      suppressClick.current = null;
+                      return;
+                    }
+                    setEditingId((cur) => (cur === b.id ? null : b.id));
+                  }}
+                  className={`pointer-events-auto absolute cursor-pointer select-none overflow-hidden rounded-sm border-l-[3px] px-2 text-[12px] leading-5 transition-[opacity,box-shadow] duration-150 ease-out ${
+                    flashId === b.id
+                      ? "z-10 ring-2 ring-cyan-400"
+                      : dragging || editingId === b.id
+                        ? "z-10 ring-1 ring-cyan-500/50"
+                        : "z-[5]"
+                  } ${moving ? "opacity-40" : b.completed ? "opacity-60" : ""}`}
                   style={{
                     top: yOf(s),
                     height: h,
@@ -395,6 +566,11 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
                     <span className={`truncate text-[14px] font-medium ${b.completed ? "line-through text-zinc-500" : "text-zinc-300"}`}>
                       {b.task_name}
                     </span>
+                    {b.template_id && (
+                      <span title="Recurring block" className="shrink-0 text-[12px] leading-none text-zinc-500">
+                        ↻
+                      </span>
+                    )}
                     {compact && bl.length > 0 && (
                       <div className="ml-auto min-w-0 shrink overflow-hidden">
                         <LinkChips links={bl} onError={onError} />
@@ -422,6 +598,37 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
                 </div>
               );
             })}
+
+            {/* move ghost: where the block lands on release (snapped to the grid) */}
+            {ghost &&
+              (() => {
+                const b = blocks.find((x) => x.id === ghost.id);
+                if (!b) return null;
+                const pl = placements.get(b.id) ?? { col: 0, cols: 1 };
+                const color = categoryColor(b.goal_id ? goalsById.get(b.goal_id)?.category : null);
+                const startHM = toHHMM(ghost.start);
+                const endHM = toHHMM(ghost.end);
+                return (
+                  <div
+                    className="pointer-events-none absolute z-30 overflow-hidden rounded-sm border border-l-[3px] border-dashed px-2 text-[12px] leading-5 shadow-lg shadow-black/40"
+                    style={{
+                      top: yOf(ghost.start),
+                      height: Math.max(12, (ghost.end - ghost.start) * PX_PER_MIN - 1),
+                      left: `calc(${(pl.col / pl.cols) * 100}% + 2px)`,
+                      width: `calc(${100 / pl.cols}% - 4px)`,
+                      borderColor: withAlpha(color, 0.7),
+                      borderLeftColor: color,
+                      borderLeftStyle: "solid",
+                      background: `linear-gradient(${withAlpha(color, 0.18)}, ${withAlpha(color, 0.18)}), rgb(24 24 27 / 0.95)`,
+                    }}
+                  >
+                    <div className="truncate pt-0.5 text-[14px] font-medium text-zinc-100">{b.task_name}</div>
+                    <div className="truncate text-[12px] text-zinc-400">
+                      {startHM}–{endHM}
+                    </div>
+                  </div>
+                );
+              })()}
           </div>
 
           {editing && (

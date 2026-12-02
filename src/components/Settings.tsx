@@ -1,8 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { JSX, ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, DEPLOY_LOG_EVENT, errorMessage } from "../lib/api";
-import type { ClaudeStatus, DeployConfig, MonitorInfo, Settings as SettingsT } from "../lib/types";
+import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { announceDataChanged, api, DEPLOY_LOG_EVENT, errorMessage } from "../lib/api";
+import { WEEKDAY_SHORT, isoDate } from "../lib/time";
+import type {
+  BlockTemplate,
+  ClaudeStatus,
+  DeployConfig,
+  ImportResult,
+  MonitorInfo,
+  PalaceExport,
+  Settings as SettingsT,
+} from "../lib/types";
 import type { SettingsHandle } from "../hooks/useSettings";
 import { normalizeSettings } from "../hooks/useSettings";
 import type { SyncEngine } from "../hooks/useSyncEngine";
@@ -332,18 +342,34 @@ function GeneralTab({
       </Section>
 
       <Section title="AI / Claude CLI">
-        <Field
-          label="Claude CLI path"
-          hint="Leave blank to auto-detect from PATH, ~/.local/bin and %APPDATA%/npm."
-        >
-          <input
-            className={inputCls}
-            value={draft.claude_path}
-            onChange={(e) => patch({ claude_path: e.target.value })}
-            placeholder="auto-detect"
-            spellCheck={false}
-          />
-        </Field>
+        <div className="grid grid-cols-[1fr_10rem] gap-3">
+          <Field
+            label="Claude CLI path"
+            hint="Leave blank to auto-detect from PATH, ~/.local/bin and %APPDATA%/npm."
+          >
+            <input
+              className={inputCls}
+              value={draft.claude_path}
+              onChange={(e) => patch({ claude_path: e.target.value })}
+              placeholder="auto-detect"
+              spellCheck={false}
+            />
+          </Field>
+          <Field label="Model" hint="Passed as --model.">
+            <select
+              className={inputCls}
+              value={draft.claude_model || "default"}
+              onChange={(e) => patch({ claude_model: e.target.value })}
+            >
+              <option value="default">default</option>
+              <option value="opus">opus</option>
+              <option value="sonnet">sonnet</option>
+              {!["", "default", "opus", "sonnet"].includes(draft.claude_model) && (
+                <option value={draft.claude_model}>{draft.claude_model}</option>
+              )}
+            </select>
+          </Field>
+        </div>
         <Field label="Command timeout (seconds)">
           <input
             className={`${inputCls} w-28`}
@@ -366,7 +392,225 @@ function GeneralTab({
         </div>
         <p className="text-[12px] text-zinc-600">The check uses the saved path. Save first if you changed it.</p>
       </Section>
+
+      <Section title="Notifications">
+        <Toggle
+          checked={draft.notifications_enabled}
+          onChange={(v) => patch({ notifications_enabled: v })}
+          label="Notify me before a block starts"
+        />
+        <Field label="Lead time" hint="A system notification with the task name and start time, for today's unfinished blocks.">
+          <select
+            className={`${inputCls} w-48 disabled:opacity-40`}
+            disabled={!draft.notifications_enabled}
+            value={draft.notification_lead_minutes}
+            onChange={(e) => patch({ notification_lead_minutes: Number(e.target.value) })}
+          >
+            {LEAD_MINUTES.map((m) => (
+              <option key={m} value={m}>
+                {m} minutes before
+              </option>
+            ))}
+            {!LEAD_MINUTES.includes(draft.notification_lead_minutes) && (
+              <option value={draft.notification_lead_minutes}>{draft.notification_lead_minutes} minutes before</option>
+            )}
+          </select>
+        </Field>
+      </Section>
+
+      <RecurringSection onError={onError} />
+
+      <DataSection onError={onError} />
     </>
+  );
+}
+
+const LEAD_MINUTES = [5, 10, 15, 30];
+
+const RECURRENCE_LABEL: Record<BlockTemplate["recurrence"], string> = {
+  daily: "every day",
+  weekdays: "weekdays",
+  weekly: "weekly",
+  custom: "custom",
+};
+
+function describeRecurrence(t: BlockTemplate): string {
+  const days = (t.days_of_week ?? "")
+    .split(",")
+    .filter(Boolean)
+    .map((d) => WEEKDAY_SHORT[Number(d)])
+    .filter(Boolean);
+  if (t.recurrence === "weekly") return days.length ? `every ${days[0]}` : "weekly";
+  if (t.recurrence === "custom") return days.join(", ") || "custom";
+  return RECURRENCE_LABEL[t.recurrence];
+}
+
+/** Recurring templates; toggles and deletes apply immediately (not part of the Save bar). */
+function RecurringSection({ onError }: { onError: (m: string) => void }) {
+  const [templates, setTemplates] = useState<BlockTemplate[] | null>(null);
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
+  const load = useCallback(async () => {
+    try {
+      setTemplates(await api.listBlockTemplates());
+    } catch (e) {
+      onErrorRef.current(errorMessage(e));
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const run = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      await load();
+      announceDataChanged();
+    } catch (e) {
+      onError(errorMessage(e));
+    }
+  };
+
+  return (
+    <Section title="Recurring blocks" aside={<span className="text-[12px] text-zinc-500">changes apply immediately</span>}>
+      {templates === null ? (
+        <p className="text-[12px] text-zinc-500">Loading…</p>
+      ) : templates.length === 0 ? (
+        <p className="text-[12px] text-zinc-600">None yet. Open a block on the schedule and choose ↻ Make recurring.</p>
+      ) : (
+        <ul className="flex flex-col divide-y divide-zinc-800 rounded-lg border border-zinc-700">
+          {templates.map((t) => (
+            <li key={t.id} className="flex items-center gap-3 px-3 py-2">
+              <Toggle
+                checked={t.active}
+                onChange={(v) => void run(() => api.updateBlockTemplate(t.id, { active: v }))}
+                label=""
+              />
+              <div className={`flex min-w-0 flex-1 flex-col ${t.active ? "" : "opacity-50"}`}>
+                <span className="truncate text-[13px] text-zinc-200">↻ {t.task_name}</span>
+                <span className="text-[12px] text-zinc-500">
+                  {t.start_time}–{t.end_time} · {describeRecurrence(t)}
+                  {t.active ? "" : " · paused"}
+                </span>
+              </div>
+              {confirmId === t.id ? (
+                <button
+                  autoFocus
+                  className="rounded border border-red-500/60 px-2.5 py-1 text-[13px] text-red-400 transition-all duration-150 ease-out hover:bg-red-950"
+                  onClick={() => void run(() => api.deleteBlockTemplate(t.id))}
+                  onBlur={() => setConfirmId(null)}
+                >
+                  Confirm delete
+                </button>
+              ) : (
+                <button className={btnCls} onClick={() => setConfirmId(t.id)}>
+                  Delete
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="text-[12px] text-zinc-600">
+        Pausing or deleting a series stops new copies. Blocks already on the schedule stay; delete those there.
+      </p>
+    </Section>
+  );
+}
+
+function countRows(doc: Partial<PalaceExport>): string {
+  const n = (k: keyof PalaceExport) => (Array.isArray(doc[k]) ? (doc[k] as unknown[]).length : 0);
+  return `${n("goals")} goals, ${n("milestones")} milestones, ${n("schedule_blocks")} blocks, ${n("block_links")} links and ${n("block_templates")} recurring templates`;
+}
+
+function summarizeImport(r: ImportResult): string {
+  const total = (m: Record<string, number>) => Object.values(m).reduce((a, b) => a + b, 0);
+  const parts = [`Imported ${total(r.inserted)} rows`];
+  const skipped = total(r.skipped);
+  if (skipped) parts.push(`skipped ${skipped} already present`);
+  if (r.detached) parts.push(`cleared ${r.detached} missing reference${r.detached === 1 ? "" : "s"}`);
+  if (r.errors.length) parts.push(`${r.errors.length} rejected`);
+  return parts.join(", ") + ".";
+}
+
+function DataSection({ onError }: { onError: (m: string) => void }) {
+  const [busy, setBusy] = useState<"export" | "import" | null>(null);
+  const [result, setResult] = useState<{ ok: boolean; message: string; details?: string[] } | null>(null);
+  const filters = [{ name: "Palace export (JSON)", extensions: ["json"] }];
+
+  async function doExport() {
+    setResult(null);
+    try {
+      const path = await saveDialog({ defaultPath: `palace-export-${isoDate()}.json`, filters });
+      if (!path) return;
+      setBusy("export");
+      const bytes = await api.exportDataToFile(path);
+      setResult({ ok: true, message: `Exported ${(bytes / 1024).toFixed(1)} KB to ${path}` });
+    } catch (e) {
+      setResult({ ok: false, message: errorMessage(e) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function doImport() {
+    setResult(null);
+    try {
+      const path = await openDialog({ multiple: false, directory: false, filters });
+      if (!path || Array.isArray(path)) return;
+      setBusy("import");
+      const text = await api.readImportFile(path);
+      let doc: Partial<PalaceExport>;
+      try {
+        doc = JSON.parse(text) as Partial<PalaceExport>;
+      } catch {
+        setResult({ ok: false, message: "That file is not valid JSON." });
+        return;
+      }
+      const confirmed = await ask(
+        `Import ${countRows(doc)}?\n\nRows whose id already exists are skipped. Nothing is overwritten or deleted.`,
+        { title: "Import Palace data", kind: "warning", okLabel: "Import", cancelLabel: "Cancel" },
+      );
+      if (!confirmed) return;
+      const r = await api.importData(text);
+      announceDataChanged();
+      setResult({ ok: r.errors.length === 0, message: summarizeImport(r), details: r.errors.slice(0, 20) });
+    } catch (e) {
+      const msg = errorMessage(e);
+      setResult({ ok: false, message: msg });
+      onError(`Import failed: ${msg}`);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Section title="Data">
+      <p className="text-[12px] leading-relaxed text-zinc-500">
+        Export writes every goal, milestone, block, link and recurring template to one JSON file. Import adds the rows
+        from such a file; rows you already have (same id) are skipped.
+      </p>
+      <div className="flex gap-2">
+        <button className={btnCls} disabled={busy !== null} onClick={() => void doExport()}>
+          {busy === "export" ? "Exporting…" : "Export JSON"}
+        </button>
+        <button className={btnCls} disabled={busy !== null} onClick={() => void doImport()}>
+          {busy === "import" ? "Importing…" : "Import JSON"}
+        </button>
+      </div>
+      {result && (
+        <div className="flex flex-col gap-1">
+          <Result ok={result.ok}>{result.message}</Result>
+          {result.details?.map((d, i) => (
+            <span key={i} className="break-words pl-5 text-[12px] text-zinc-500">
+              {d}
+            </span>
+          ))}
+        </div>
+      )}
+    </Section>
   );
 }
 

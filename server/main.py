@@ -31,7 +31,7 @@ log = logging.getLogger("palace.sync")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 
 SECRET = os.environ.get("SYNC_SECRET_KEY", "").strip()
-ENTITIES = {"goals", "milestones", "schedule_blocks", "block_links"}
+ENTITIES = {"goals", "milestones", "schedule_blocks", "block_links", "block_templates"}
 
 
 def db_path_from_env() -> Path:

@@ -10,6 +10,7 @@ use serde::{Serialize, Serializer};
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/001_core_tables.sql")),
     (2, include_str!("../migrations/002_links_milestones_sync_cursors.sql")),
+    (3, include_str!("../migrations/003_recurring_blocks.sql")),
 ];
 
 /// Error type returned by every command. Serializes to a plain string for the frontend.

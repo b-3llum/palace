@@ -11,6 +11,19 @@ export function errorMessage(e: unknown): string {
   return JSON.stringify(e);
 }
 
+/** Window event carrying a non-fatal warning string (e.g. block overlap) for a toast. */
+export const WARNING_EVENT = "palace:warning";
+
+function surfaceWarning(b: T.BlockMutation): T.BlockMutation {
+  if (b.warning) window.dispatchEvent(new CustomEvent<string>(WARNING_EVENT, { detail: b.warning }));
+  return b;
+}
+
+/** Tells every data hook to reload (same event the sync engine fires). */
+export function announceDataChanged(): void {
+  window.dispatchEvent(new Event("palace:data-changed"));
+}
+
 export const api = {
   // goals
   createGoal: (goal: T.NewGoal) => invoke<T.Goal>("create_goal", { goal }),
@@ -30,8 +43,10 @@ export const api = {
   getUnscheduledMilestones: (date: string) => invoke<T.Milestone[]>("get_unscheduled_milestones", { date }),
 
   // schedule blocks
-  createBlock: (block: T.NewBlock) => invoke<T.ScheduleBlock>("create_block", { block }),
-  updateBlock: (id: string, patch: T.BlockPatch) => invoke<T.ScheduleBlock>("update_block", { id, patch }),
+  /** Overlaps are allowed; a warning toast is raised via WARNING_EVENT. */
+  createBlock: (block: T.NewBlock) => invoke<T.BlockMutation>("create_block", { block }).then(surfaceWarning),
+  updateBlock: (id: string, patch: T.BlockPatch) =>
+    invoke<T.BlockMutation>("update_block", { id, patch }).then(surfaceWarning),
   deleteBlock: (id: string) => invoke<void>("delete_block", { id }),
   listBlocks: (from?: string, to?: string) =>
     invoke<T.ScheduleBlock[]>("list_blocks", { from: from ?? null, to: to ?? null }),
@@ -45,6 +60,31 @@ export const api = {
   listLinks: (block_id?: string) => invoke<T.BlockLink[]>("list_links", { block_id: block_id ?? null }),
   getLink: (id: string) => invoke<T.BlockLink>("get_link", { id }),
   getLinksForDate: (date: string) => invoke<T.BlockLink[]>("get_links_for_date", { date }),
+
+  // recurring block templates
+  createBlockTemplate: (template: T.NewTemplate) => invoke<T.BlockTemplate>("create_block_template", { template }),
+  updateBlockTemplate: (id: string, patch: T.TemplatePatch) =>
+    invoke<T.BlockTemplate>("update_block_template", { id, patch }),
+  deleteBlockTemplate: (id: string) => invoke<void>("delete_block_template", { id }),
+  listBlockTemplates: () => invoke<T.BlockTemplate[]>("list_block_templates"),
+  /** Creates missing instances of active templates in [from_date, to_date]; returns the new blocks. */
+  generateRecurringBlocks: (from_date: string, to_date: string) =>
+    invoke<T.ScheduleBlock[]>("generate_recurring_blocks", { from_date, to_date }),
+
+  // analytics
+  getAnalytics: (from_date: string, to_date: string) => invoke<T.Analytics>("get_analytics", { from_date, to_date }),
+
+  // notifications
+  /** Per-block reminder on top of the global setting (in memory until restart). 0 cancels. */
+  scheduleNotification: (block_id: string, minutes_before: number) =>
+    invoke<void>("schedule_notification", { block_id, minutes_before }),
+
+  // export / import
+  exportData: () => invoke<T.PalaceExport>("export_data"),
+  /** Inserts rows whose ids are new; existing ids are skipped. */
+  importData: (json: T.PalaceExport | string) => invoke<T.ImportResult>("import_data", { json }),
+  exportDataToFile: (path: string) => invoke<number>("export_data_to_file", { path }),
+  readImportFile: (path: string) => invoke<string>("read_import_file", { path }),
 
   // settings
   getSettings: () => invoke<T.Settings>("get_settings"),
