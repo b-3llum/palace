@@ -27,6 +27,12 @@ pub struct Settings {
     /// Global shortcut that toggles focus mode from anywhere.
     /// Plain `F` is handled in-app only (a global bare `F` would swallow the key system-wide).
     pub focus_shortcut: String,
+    /// Default focus layout: "workspace" (clock on every screen except the
+    /// workspace screen) or "lock_all" (clock on every screen).
+    pub focus_mode: String,
+    /// Name of the monitor kept free in workspace mode (e.g. `\\.\DISPLAY1`).
+    /// Empty = the OS primary display.
+    pub focus_workspace_monitor: String,
     /// Seconds between background push+pull cycles.
     pub sync_interval_secs: u64,
     /// Last-used values of Settings → Server Deploy.
@@ -43,6 +49,8 @@ impl Default for Settings {
             claude_path: String::new(),
             ai_timeout_secs: 30,
             focus_shortcut: "Ctrl+Alt+F".into(),
+            focus_mode: "workspace".into(),
+            focus_workspace_monitor: String::new(),
             sync_interval_secs: 60,
             deploy: DeployConfig::default(),
         }

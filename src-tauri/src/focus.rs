@@ -1,40 +1,39 @@
-//! Focus Chamber: blacks out every secondary monitor and turns the main window
-//! into a fullscreen focus view on the primary monitor.
+//! Focus Chamber: covers monitors with a fullscreen focus clock (time, current
+//! task, elapsed) so the only thing left to look at is your work.
+//!
+//! Modes:
+//! - `workspace` (default): every monitor EXCEPT the workspace monitor gets a
+//!   clock overlay. The workspace monitor (Settings → General → Focus mode;
+//!   default = OS primary display) stays fully usable for your apps.
+//! - `lock_all`: every monitor gets a clock overlay.
+//!
+//! The Palace main window is left alone; it shows a slim "focus active" banner.
 //!
 //! Shortcuts:
-//! - The configurable global shortcut (default `Ctrl+Alt+F`) enters focus mode from anywhere.
-//!   Plain `F` is handled in the frontend while Palace has focus; registering a bare `F`
-//!   globally would swallow that key in every other application.
-//! - While focus mode is active, `Escape` is registered globally (the blackout overlays
-//!   cover everything anyway) and released again on exit.
+//! - The configurable global shortcut (default `Ctrl+Alt+F`) toggles focus from
+//!   anywhere. Plain `F` / `Shift+F` are handled in the frontend while Palace has
+//!   focus; a bare global `F` would swallow the key in every other application.
+//! - `Escape` is registered globally only in `lock_all` mode. In workspace mode the
+//!   apps you work in need their Escape key; press it on an overlay or use the toggle.
 
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::{
-    AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, State, WebviewUrl,
-    WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Emitter, Manager, Monitor, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 
-use crate::db::{err, AppError, CmdResult};
+use crate::db::{AppError, CmdResult};
 use crate::settings::SettingsStore;
 
-pub const BLACKOUT_PREFIX: &str = "blackout-";
+pub const OVERLAY_PREFIX: &str = "focus-overlay-";
 pub const FOCUS_EVENT: &str = "focus-changed";
-
-#[derive(Debug, Clone)]
-struct SavedWindow {
-    position: PhysicalPosition<i32>,
-    size: PhysicalSize<u32>,
-    maximized: bool,
-}
 
 #[derive(Default)]
 struct Inner {
     active: bool,
+    lock_all: bool,
     started_at: Option<String>,
-    saved: Option<SavedWindow>,
+    covered: usize,
 }
 
 #[derive(Default)]
@@ -50,6 +49,10 @@ impl FocusState {
 pub struct FocusStatus {
     pub active: bool,
     pub started_at: Option<String>,
+    /// True when every screen is covered.
+    pub lock_all: bool,
+    /// Number of monitors covered by a clock overlay.
+    pub covered: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,7 +64,10 @@ pub struct MonitorInfo {
     pub width: u32,
     pub height: u32,
     pub scale_factor: f64,
+    /// The OS primary display.
     pub is_primary: bool,
+    /// The monitor left free in workspace mode (per current settings).
+    pub is_workspace: bool,
 }
 
 fn escape_shortcut() -> Shortcut {
@@ -77,18 +83,26 @@ fn same_monitor(a: &Monitor, b: &Monitor) -> bool {
     a.position() == b.position() && a.size() == b.size()
 }
 
-/// The primary monitor is the one containing the main window; falls back to the
-/// OS primary monitor, then to the first enumerated monitor.
-fn primary_monitor(app: &AppHandle) -> CmdResult<Option<Monitor>> {
+/// The workspace monitor: the one named in settings, else the OS primary
+/// display, else the monitor holding the main window, else the first one.
+fn workspace_monitor(app: &AppHandle, monitors: &[Monitor]) -> CmdResult<Option<Monitor>> {
+    let wanted = app.state::<SettingsStore>().get().focus_workspace_monitor;
+    let wanted = wanted.trim();
+    if !wanted.is_empty() {
+        if let Some(m) = monitors.iter().find(|m| m.name().map(|n| n == wanted).unwrap_or(false)) {
+            return Ok(Some(m.clone()));
+        }
+        log::warn!("workspace monitor '{wanted}' not connected; using the primary display");
+    }
+    if let Some(m) = app.primary_monitor()? {
+        return Ok(Some(m));
+    }
     if let Some(main) = app.get_webview_window("main") {
         if let Some(m) = main.current_monitor()? {
             return Ok(Some(m));
         }
     }
-    if let Some(m) = app.primary_monitor()? {
-        return Ok(Some(m));
-    }
-    Ok(app.available_monitors()?.into_iter().next())
+    Ok(monitors.first().cloned())
 }
 
 /// Called from the global-shortcut plugin handler (registered in lib.rs).
@@ -109,7 +123,7 @@ pub fn handle_shortcut(app: &AppHandle, shortcut: &Shortcut, state: ShortcutStat
     if parse_shortcut(&configured).map(|s| s == *shortcut).unwrap_or(false) {
         tauri::async_runtime::spawn(async move {
             let active = app.state::<FocusState>().lock().active;
-            let res = if active { exit(&app).await } else { enter(&app).await };
+            let res = if active { exit(&app).await } else { enter(&app, None).await };
             if let Err(e) = res {
                 log::error!("focus toggle failed: {}", e.0);
             }
@@ -133,51 +147,52 @@ pub fn register_focus_shortcut(app: &AppHandle) {
 
 pub fn rebind_focus_shortcut(app: &AppHandle, old: &str, new: &str) -> CmdResult<()> {
     let new_sc = parse_shortcut(new)?;
+    let gs = app.global_shortcut();
     if let Ok(old_sc) = parse_shortcut(old) {
-        let gs = app.global_shortcut();
         if gs.is_registered(old_sc) {
             gs.unregister(old_sc)?;
         }
     }
-    let active = app.state::<FocusState>().lock().active;
-    if !active {
-        app.global_shortcut().register(new_sc)?;
-    }
+    // Stays registered while focus is active: it is also the way out.
+    gs.register(new_sc)?;
     Ok(())
 }
 
-pub async fn enter(app: &AppHandle) -> CmdResult<FocusStatus> {
+fn close_overlays(app: &AppHandle) {
+    for (label, win) in app.webview_windows() {
+        if label.starts_with(OVERLAY_PREFIX) {
+            if let Err(e) = win.destroy() {
+                log::warn!("failed to close {label}: {e}");
+            }
+        }
+    }
+}
+
+/// `lock_all`: None = use the configured default mode.
+pub async fn enter(app: &AppHandle, lock_all: Option<bool>) -> CmdResult<FocusStatus> {
     let state = app.state::<FocusState>();
     if state.lock().active {
         return Ok(status(&state));
     }
-    let Some(main) = app.get_webview_window("main") else {
-        return err("main window not found");
-    };
+    let lock_all = lock_all.unwrap_or_else(|| app.state::<SettingsStore>().get().focus_mode == "lock_all");
 
-    // 1. Remember the main window geometry for restoration.
-    let saved = SavedWindow {
-        position: main.outer_position()?,
-        size: main.outer_size()?,
-        maximized: main.is_maximized()?,
-    };
-
-    // 2. Black out every secondary monitor.
-    let primary = primary_monitor(app)?;
     let monitors = app.available_monitors()?;
+    let workspace = workspace_monitor(app, &monitors)?;
+    close_overlays(app); // strays from a crashed session
+
+    let mut covered = 0;
+    let mut workspace_overlay = None;
     for (index, monitor) in monitors.iter().enumerate() {
-        if primary.as_ref().is_some_and(|p| same_monitor(p, monitor)) {
+        let is_workspace = workspace.as_ref().is_some_and(|w| same_monitor(w, monitor));
+        if is_workspace && !lock_all {
             continue;
         }
-        let label = format!("{BLACKOUT_PREFIX}{index}");
-        if app.get_webview_window(&label).is_some() {
-            continue;
-        }
+        let label = format!("{OVERLAY_PREFIX}{index}");
         let scale = monitor.scale_factor();
         let pos = monitor.position().to_logical::<f64>(scale);
         let size = monitor.size().to_logical::<f64>(scale);
-        let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("blackout".into()))
-            .title("Palace — blackout")
+        let built = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("focus-overlay".into()))
+            .title("Palace — focus")
             .position(pos.x, pos.y)
             .inner_size(size.width, size.height)
             .decorations(false)
@@ -188,40 +203,43 @@ pub async fn enter(app: &AppHandle) -> CmdResult<FocusStatus> {
             .transparent(false)
             .background_color(tauri::window::Color(0, 0, 0, 255))
             .disable_drag_drop_handler()
-            .build()?;
-        win.set_fullscreen(true)?;
-        if let Err(e) = win.set_ignore_cursor_events(true) {
-            log::warn!("set_ignore_cursor_events failed on {label}: {e}");
+            .build();
+        let win = match built {
+            Ok(w) => w,
+            Err(e) => {
+                close_overlays(app);
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = win.set_fullscreen(true) {
+            log::warn!("set_fullscreen failed on {label}: {e}");
         }
+        if is_workspace {
+            workspace_overlay = Some(win);
+        }
+        covered += 1;
     }
 
-    // 3. Main window → fullscreen focus view.
-    if saved.maximized {
-        main.unmaximize()?;
-    }
-    main.set_fullscreen(true)?;
-    main.set_focus()?;
-
-    // Escape exits from anywhere while focused; the toggle shortcut is released
-    // so it cannot re-enter while active (it is re-registered on exit).
     let gs = app.global_shortcut();
-    let esc = escape_shortcut();
-    if !gs.is_registered(esc) {
-        if let Err(e) = gs.register(esc) {
-            log::warn!("could not register Escape: {e}");
+    if lock_all {
+        // Nothing else is usable, so Escape can safely exit from anywhere.
+        let esc = escape_shortcut();
+        if !gs.is_registered(esc) {
+            if let Err(e) = gs.register(esc) {
+                log::warn!("could not register Escape: {e}");
+            }
         }
-    }
-    if let Ok(sc) = parse_shortcut(&app.state::<SettingsStore>().get().focus_shortcut) {
-        if gs.is_registered(sc) {
-            let _ = gs.unregister(sc);
+        if let Some(w) = workspace_overlay {
+            let _ = w.set_focus();
         }
     }
 
     {
         let mut inner = state.lock();
         inner.active = true;
+        inner.lock_all = lock_all;
+        inner.covered = covered;
         inner.started_at = Some(crate::db::now_iso());
-        inner.saved = Some(saved);
     }
     let st = status(&state);
     app.emit(FOCUS_EVENT, &st)?;
@@ -230,58 +248,23 @@ pub async fn enter(app: &AppHandle) -> CmdResult<FocusStatus> {
 
 pub async fn exit(app: &AppHandle) -> CmdResult<FocusStatus> {
     let state = app.state::<FocusState>();
-
-    // 1. Close overlays (always, even if state says inactive — cleans up strays).
-    for (label, win) in app.webview_windows() {
-        if label.starts_with(BLACKOUT_PREFIX) {
-            if let Err(e) = win.destroy() {
-                log::warn!("failed to close {label}: {e}");
-            }
-        }
-    }
-
-    let saved = {
+    // Always close overlays, even if state says inactive: cleans up strays.
+    close_overlays(app);
+    {
         let mut inner = state.lock();
-        let was_active = inner.active;
         inner.active = false;
+        inner.lock_all = false;
+        inner.covered = 0;
         inner.started_at = None;
-        let saved = inner.saved.take();
-        if !was_active && saved.is_none() {
-            None
-        } else {
-            Some(saved)
-        }
-    };
-
-    // 2. Restore the main window.
-    if let Some(saved) = saved {
-        if let Some(main) = app.get_webview_window("main") {
-            main.set_fullscreen(false)?;
-            if let Some(s) = saved {
-                main.set_size(s.size)?;
-                main.set_position(s.position)?;
-                if s.maximized {
-                    main.maximize()?;
-                }
-            }
-            let _ = main.set_focus();
-        }
     }
-
-    // 3. Shortcuts: drop Escape, bring back the toggle.
     let gs = app.global_shortcut();
     let esc = escape_shortcut();
     if gs.is_registered(esc) {
         let _ = gs.unregister(esc);
     }
-    if let Ok(sc) = parse_shortcut(&app.state::<SettingsStore>().get().focus_shortcut) {
-        if !gs.is_registered(sc) {
-            if let Err(e) = gs.register(sc) {
-                log::warn!("could not re-register focus shortcut: {e}");
-            }
-        }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_focus();
     }
-
     let st = status(&state);
     app.emit(FOCUS_EVENT, &st)?;
     Ok(st)
@@ -292,14 +275,16 @@ fn status(state: &FocusState) -> FocusStatus {
     FocusStatus {
         active: inner.active,
         started_at: inner.started_at.clone(),
+        lock_all: inner.lock_all,
+        covered: inner.covered,
     }
 }
 
 // ---------------- commands ----------------
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn enter_focus(app: AppHandle) -> CmdResult<FocusStatus> {
-    enter(&app).await
+pub async fn enter_focus(app: AppHandle, lock_all: Option<bool>) -> CmdResult<FocusStatus> {
+    enter(&app, lock_all).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -314,9 +299,10 @@ pub async fn get_focus_status(state: State<'_, FocusState>) -> CmdResult<FocusSt
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_monitors(app: AppHandle) -> CmdResult<Vec<MonitorInfo>> {
-    let primary = primary_monitor(&app)?;
-    Ok(app
-        .available_monitors()?
+    let monitors = app.available_monitors()?;
+    let primary = app.primary_monitor()?;
+    let workspace = workspace_monitor(&app, &monitors)?;
+    Ok(monitors
         .iter()
         .enumerate()
         .map(|(index, m)| MonitorInfo {
@@ -328,6 +314,7 @@ pub async fn list_monitors(app: AppHandle) -> CmdResult<Vec<MonitorInfo>> {
             height: m.size().height,
             scale_factor: m.scale_factor(),
             is_primary: primary.as_ref().is_some_and(|p| same_monitor(p, m)),
+            is_workspace: workspace.as_ref().is_some_and(|w| same_monitor(w, m)),
         })
         .collect())
 }

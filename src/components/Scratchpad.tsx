@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { JSX } from "react";
 import { obsidianUri } from "../lib/actions";
+import { ResizeHandle, usePersistentSize } from "./ResizeHandle";
 
 export interface ScratchpadProps {
   vaultName: string;
@@ -9,6 +10,7 @@ export interface ScratchpadProps {
 }
 
 const KEY = "scratchpad";
+const maxScratchpad = () => Math.max(120, Math.round(window.innerHeight * 0.6));
 const OPEN_KEY = "scratchpad:open";
 
 function today(): string {
@@ -30,6 +32,7 @@ const btn = "px-1.5 py-0.5 text-[12px] text-zinc-500 hover:text-zinc-300 transit
 export function Scratchpad({ vaultName, onError, onOpenSettings }: ScratchpadProps): JSX.Element {
   const [text, setText] = useState<string>(() => readLS(KEY));
   const [open, setOpen] = useState<boolean>(() => readLS(OPEN_KEY) === "1");
+  const [height, setHeight, resetHeight] = usePersistentSize("scratchpad", 200, 80, maxScratchpad);
   const [linkMode, setLinkMode] = useState(false);
   const [fileName, setFileName] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -105,7 +108,18 @@ export function Scratchpad({ vaultName, onError, onOpenSettings }: ScratchpadPro
   }
 
   return (
-    <div className="border-t border-zinc-800 bg-surface-1 flex flex-col shrink-0">
+    <div className="relative border-t border-zinc-800 bg-surface-1 flex flex-col shrink-0">
+      {open && (
+        <ResizeHandle
+          axis="y"
+          direction={-1}
+          size={height}
+          onResize={setHeight}
+          onReset={resetHeight}
+          label="Resize scratchpad"
+          className="absolute inset-x-0 -top-[3px]"
+        />
+      )}
       <div className="h-8 flex items-center gap-2 px-3 text-[12px]">
         <button
           onClick={toggle}
@@ -171,7 +185,8 @@ export function Scratchpad({ vaultName, onError, onOpenSettings }: ScratchpadPro
           onChange={(e) => setText(e.target.value)}
           placeholder="Quick notes..."
           spellCheck={false}
-          className="h-[200px] max-h-[200px] overflow-y-auto resize-none bg-transparent focus:bg-transparent focus:shadow-none border-0 border-t border-zinc-800 rounded-none text-zinc-300 text-[13px] p-3"
+          style={{ height }}
+          className="overflow-y-auto resize-none bg-transparent focus:bg-transparent focus:shadow-none border-0 border-t border-zinc-800 rounded-none text-zinc-300 text-[13px] p-3"
         />
       )}
     </div>

@@ -4,9 +4,14 @@ import { api, errorMessage } from "../lib/api";
 import { setMilestoneDrag } from "../lib/dnd";
 import { categoryColor } from "../lib/colors";
 import type { Goal, GoalStatus, Milestone } from "../lib/types";
+import { ResizeHandle } from "./ResizeHandle";
 
 export interface GoalDrawerProps {
   open: boolean;
+  /** Width in px (resizable from the left edge). */
+  width: number;
+  onResize: (width: number) => void;
+  onResetWidth: () => void;
   onClose: () => void;
   goals: Goal[];
   milestones: Milestone[];
@@ -31,7 +36,7 @@ const btnCls =
   "rounded px-2 py-1 text-[13px] text-zinc-400 hover:text-zinc-200 transition-all duration-150 ease-out disabled:opacity-40";
 
 export function GoalDrawer(props: GoalDrawerProps): JSX.Element {
-  const { open, onClose, goals, milestones, unscheduledIds, onChanged, onError, onDecompose } = props;
+  const { open, onClose, goals, milestones, unscheduledIds, onChanged, onError, onDecompose, width, onResize, onResetWidth } = props;
   const [filter, setFilter] = useState<Filter>("active");
   const [expanded, setExpanded] = useState<string | null>(null);
 
@@ -118,10 +123,22 @@ export function GoalDrawer(props: GoalDrawerProps): JSX.Element {
   return (
     <aside
       aria-hidden={!open}
-      className={`fixed top-0 right-0 bottom-0 z-40 w-[360px] max-w-full flex flex-col bg-surface-1 border-l border-zinc-800 transition-transform duration-200 ${
+      className={`absolute top-0 right-0 bottom-0 z-40 max-w-full flex flex-col bg-surface-1 border-l border-zinc-800 transition-transform duration-200 ${
         open ? "translate-x-0" : "translate-x-full"
       }`}
+      style={{ width }}
     >
+      {open && (
+        <ResizeHandle
+          axis="x"
+          direction={-1}
+          size={width}
+          onResize={onResize}
+          onReset={onResetWidth}
+          label="Resize goals panel"
+          className="absolute inset-y-0 -left-[3px]"
+        />
+      )}
       <header className="flex items-center gap-2 px-3 py-2 border-b border-zinc-800">
         <h2 className="text-[1.125rem] font-semibold text-zinc-200 flex-1">Goals</h2>
         <div className="flex rounded overflow-hidden bg-zinc-800/50">

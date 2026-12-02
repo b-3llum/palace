@@ -233,6 +233,10 @@ function GeneralTab({
     }
   }
 
+  useEffect(() => {
+    api.listMonitors().then(setMonitors).catch(() => undefined);
+  }, []);
+
   async function detect() {
     setBusy("monitors");
     try {
@@ -258,7 +262,66 @@ function GeneralTab({
       </Section>
 
       <Section title="Focus mode">
-        <Field label="Global shortcut" hint="Works system-wide. Plain F also enters focus inside Palace.">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-[12px] text-zinc-500">Default layout (F, and the global shortcut)</span>
+          <div className="flex flex-col gap-1.5">
+            {(
+              [
+                ["workspace", "Workspace", "Clock on every screen except your workspace screen, which stays free for work."],
+                ["lock_all", "Lock all", "Clock on every screen, including the workspace. Esc exits."],
+              ] as const
+            ).map(([value, label, desc]) => (
+              <label key={value} className="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="focus_mode"
+                  className="mt-1 accent-cyan-500"
+                  checked={(draft.focus_mode || "workspace") === value}
+                  onChange={() => patch({ focus_mode: value })}
+                />
+                <span className="flex flex-col">
+                  <span className="text-[13px] text-zinc-300">{label}</span>
+                  <span className="text-[12px] text-zinc-600">{desc}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+          <span className="text-[12px] text-zinc-600">The header has buttons for both layouts. In-app, Shift+F always locks all.</span>
+        </div>
+
+        <Field label="Workspace screen" hint="The screen you work on. It stays uncovered in Workspace mode.">
+          <div className="flex gap-2">
+            <select
+              className={`${inputCls} max-w-md`}
+              value={draft.focus_workspace_monitor}
+              onChange={(e) => patch({ focus_workspace_monitor: e.target.value })}
+            >
+              <option value="">Primary display (auto)</option>
+              {(monitors ?? [])
+                .filter((m) => m.name)
+                .map((m) => (
+                  <option key={m.index} value={m.name ?? ""}>
+                    Screen {m.index + 1}: {m.width}×{m.height}
+                    {m.is_primary ? " (primary)" : ""} {m.name}
+                  </option>
+                ))}
+              {draft.focus_workspace_monitor &&
+                !(monitors ?? []).some((m) => m.name === draft.focus_workspace_monitor) && (
+                  <option value={draft.focus_workspace_monitor}>{draft.focus_workspace_monitor} (not connected)</option>
+                )}
+            </select>
+            <button className={btnCls} onClick={() => void detect()} disabled={busy === "monitors"}>
+              {busy === "monitors" ? "Detecting…" : "Refresh"}
+            </button>
+          </div>
+        </Field>
+        {monitors && monitors.length === 1 && (
+          <p className="text-[12px] text-amber-400/80">
+            Only one screen detected. Workspace mode has nothing to cover; use Lock all.
+          </p>
+        )}
+
+        <Field label="Global shortcut" hint="Toggles focus from any app (enter and exit).">
           <input
             className={`${inputCls} max-w-xs`}
             value={draft.focus_shortcut}
@@ -266,28 +329,6 @@ function GeneralTab({
             placeholder="Ctrl+Alt+F"
           />
         </Field>
-        <div className="flex flex-col gap-2">
-          <div>
-            <button className={btnCls} onClick={() => void detect()} disabled={busy === "monitors"}>
-              {busy === "monitors" ? "Detecting…" : "Detect monitors"}
-            </button>
-          </div>
-          {monitors && (
-            <ul className="flex flex-col gap-0.5 text-[12px] text-zinc-500">
-              {monitors.length === 0 && <li>No monitors found.</li>}
-              {monitors.map((m) => (
-                <li key={m.index} className="flex gap-2">
-                  <span className="text-zinc-600">#{m.index}</span>
-                  <span className="text-zinc-300">{m.name ?? "Unnamed"}</span>
-                  <span>
-                    {m.width}×{m.height} @{m.scale_factor}x
-                  </span>
-                  {m.is_primary && <span className="text-cyan-400">primary</span>}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
       </Section>
 
       <Section title="AI / Claude CLI">

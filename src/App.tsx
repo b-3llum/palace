@@ -10,7 +10,10 @@ import { TimeBlockMatrix } from "./components/TimeBlockMatrix";
 import { GoalDrawer } from "./components/GoalDrawer";
 import { Scratchpad } from "./components/Scratchpad";
 import { Settings } from "./components/Settings";
-import { FocusMode } from "./components/FocusMode";
+import { formatElapsed } from "./lib/time";
+import { usePersistentSize } from "./components/ResizeHandle";
+
+const maxDrawerWidth = () => Math.max(320, Math.round(window.innerWidth * 0.6));
 import { AiPanel } from "./components/AiPanel";
 
 interface Toast {
@@ -35,10 +38,11 @@ function formatDateHeading(date: string): string {
 export default function App() {
   const [date, setDate] = useState(isoDate());
   const data = usePalaceData(date);
-  const [focus, setFocus] = useState<FocusStatus>({ active: false, started_at: null });
+  const [focus, setFocus] = useState<FocusStatus>({ active: false, started_at: null, lock_all: false, covered: 0 });
   const settingsHandle = useSettings();
   const settings = settingsHandle.settings;
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerWidth, setDrawerWidth, resetDrawerWidth] = usePersistentSize("goal-drawer", 360, 280, maxDrawerWidth);
   const [view, setView] = useState<"schedule" | "settings">("schedule");
   const settingsOpen = view === "settings";
   const [aiOpen, setAiOpen] = useState(false);
@@ -69,11 +73,26 @@ export default function App() {
     if (settingsHandle.error) notify(`Could not load settings: ${settingsHandle.error}`);
   }, [settingsHandle.error, notify]);
 
-  const enterFocus = useCallback(() => {
-    api.enterFocus().catch((e) => notify(`Could not enter focus: ${errorMessage(e)}`));
+  /** lockAll: undefined = the default mode from Settings. */
+  const enterFocus = useCallback(
+    (lockAll?: boolean) => {
+      api
+        .enterFocus(lockAll)
+        .then((st) => {
+          if (st.active && st.covered === 0) {
+            notify("Only one screen is connected, so there is nothing to cover besides your workspace. Use Lock all to cover it.");
+          }
+        })
+        .catch((e) => notify(`Could not enter focus: ${errorMessage(e)}`));
+    },
+    [notify],
+  );
+  const exitFocus = useCallback(() => {
+    api.exitFocus().catch((e) => notify(`Could not exit focus: ${errorMessage(e)}`));
   }, [notify]);
 
-  // In-app plain `F` enters focus (the global shortcut is configurable, default Ctrl+Alt+F).
+  // In-app: F = focus (default mode), Shift+F = lock all screens.
+  // The global shortcut (default Ctrl+Alt+F) toggles from anywhere.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (focus.active || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
@@ -81,16 +100,17 @@ export default function App() {
       if (settingsOpen || aiOpen) return;
       if (e.key === "f" || e.key === "F") {
         e.preventDefault();
-        enterFocus();
+        enterFocus(e.shiftKey ? true : undefined);
+      }
+      if ((e.key === "a" || e.key === "A") && !e.shiftKey) {
+        e.preventDefault();
+        setAiGoal(null);
+        setAiOpen(true);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [focus.active, settingsOpen, aiOpen, enterFocus]);
-
-  if (focus.active) {
-    return <FocusMode startedAt={focus.started_at} />;
-  }
 
   const completed = data.blocks.filter((b) => b.completed).length;
   const scheduledMinutes = data.blocks.reduce((sum, b) => {
@@ -166,7 +186,7 @@ export default function App() {
                   setAiGoal(null);
                   setAiOpen(true);
                 }}
-                title="AI: decompose, schedule, review"
+                title="AI: plan, decompose, schedule, review (A)"
               >
                 ✦ AI
               </HeaderButton>
@@ -175,15 +195,38 @@ export default function App() {
               </HeaderButton>
             </>
           )}
-          <button
-            onClick={enterFocus}
-            title={`Enter focus (F in-app, ${settings?.focus_shortcut || "Ctrl+Alt+F"} globally)`}
-            className="ml-1 rounded bg-cyan-600 px-2.5 py-1 text-[13px] font-semibold text-zinc-950 transition-all duration-150 ease-out hover:bg-cyan-500"
-          >
-            Enter Focus <kbd className="ml-1 opacity-60">F</kbd>
-          </button>
+          {focus.active ? (
+            <button
+              onClick={exitFocus}
+              title={`Exit focus (${settings?.focus_shortcut || "Ctrl+Alt+F"})`}
+              className="ml-1 rounded border border-cyan-600/60 px-2.5 py-1 text-[13px] text-cyan-300 transition-all duration-150 ease-out hover:bg-cyan-950"
+            >
+              Exit Focus
+            </button>
+          ) : (
+            <div className="ml-1 flex overflow-hidden rounded">
+              <button
+                onClick={() => enterFocus(false)}
+                title={`Clock on every screen except your workspace screen (F in-app, ${
+                  settings?.focus_shortcut || "Ctrl+Alt+F"
+                } globally use your default mode)`}
+                className="bg-cyan-600 px-2.5 py-1 text-[13px] font-semibold text-zinc-950 transition-all duration-150 ease-out hover:bg-cyan-500"
+              >
+                Focus <kbd className="ml-1 opacity-60">F</kbd>
+              </button>
+              <button
+                onClick={() => enterFocus(true)}
+                title="Lock every screen, including the workspace (Shift+F in-app, Esc to exit)"
+                className="border-l border-cyan-800 bg-cyan-700 px-2 py-1 text-[13px] text-zinc-950 transition-all duration-150 ease-out hover:bg-cyan-500"
+              >
+                Lock all
+              </button>
+            </div>
+          )}
         </div>
       </header>
+
+      {focus.active && <FocusBanner status={focus} shortcut={settings?.focus_shortcut || "Ctrl+Alt+F"} onExit={exitFocus} />}
 
       {settingsOpen ? (
         <Settings handle={settingsHandle} sync={sync} onClose={() => setView("schedule")} onError={notify} />
@@ -191,7 +234,7 @@ export default function App() {
         <>
           {/* Main */}
           <main className="relative flex min-h-0 flex-1">
-            <section className={`min-w-0 flex-1 transition-[margin] duration-200 ${drawerOpen ? "mr-[360px]" : ""}`}>
+            <section className="min-w-0 flex-1" style={{ marginRight: drawerOpen ? drawerWidth : 0 }}>
               {data.loading && data.blocks.length === 0 ? (
                 <div className="p-4 text-zinc-500">Loading…</div>
               ) : (
@@ -207,6 +250,9 @@ export default function App() {
             </section>
             <GoalDrawer
               open={drawerOpen}
+              width={drawerWidth}
+              onResize={setDrawerWidth}
+              onResetWidth={resetDrawerWidth}
               onClose={() => setDrawerOpen(false)}
               goals={data.goals}
               milestones={data.milestones}
@@ -218,6 +264,15 @@ export default function App() {
                 setAiOpen(true);
               }}
             />
+            <AiPanel
+              open={aiOpen}
+              onClose={() => setAiOpen(false)}
+              date={date}
+              goals={data.goals}
+              initialGoal={aiGoal}
+              onChanged={data.reload}
+              onError={notify}
+            />
           </main>
 
           <Scratchpad
@@ -227,16 +282,6 @@ export default function App() {
           />
         </>
       )}
-
-      <AiPanel
-        open={aiOpen}
-        onClose={() => setAiOpen(false)}
-        date={date}
-        goals={data.goals}
-        initialGoal={aiGoal}
-        onChanged={data.reload}
-        onError={notify}
-      />
 
       {/* Toasts */}
       <div className="pointer-events-none fixed right-3 bottom-12 z-[100] flex flex-col gap-2">
@@ -296,5 +341,35 @@ function SyncIndicator({ state }: { state: ReturnType<typeof useSyncEngine> }) {
     <span className="flex items-center gap-1.5 px-1 text-[12px] text-zinc-500" title={title}>
       <span className={`inline-block h-1.5 w-1.5 rounded-full ${color}`} /> sync
     </span>
+  );
+}
+
+function FocusBanner({ status, shortcut, onExit }: { status: FocusStatus; shortcut: string; onExit: () => void }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const started = status.started_at ? Date.parse(status.started_at) : NaN;
+  const elapsed = Number.isNaN(started) ? 0 : (now - started) / 1000;
+  const what = status.lock_all
+    ? "all screens locked"
+    : status.covered === 0
+      ? "no other screens to cover"
+      : `${status.covered} other screen${status.covered === 1 ? "" : "s"} showing the clock`;
+  return (
+    <div className="flex h-8 shrink-0 items-center gap-3 border-b border-cyan-900/60 bg-cyan-950/40 px-4 text-[12px]">
+      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-400" />
+      <span className="font-semibold text-cyan-300">Focus</span>
+      <span className="tabular-nums text-cyan-200">{formatElapsed(elapsed)}</span>
+      <span className="text-zinc-500">· {what}</span>
+      <span className="ml-auto text-zinc-500">
+        {shortcut}
+        {status.lock_all ? " or Esc" : ""} to exit
+      </span>
+      <button onClick={onExit} className="text-cyan-300 transition-all duration-150 ease-out hover:text-cyan-100">
+        Exit
+      </button>
+    </div>
   );
 }

@@ -106,6 +106,10 @@ export interface Settings {
   claude_path: string;
   ai_timeout_secs: number;
   focus_shortcut: string;
+  /** Default focus layout. */
+  focus_mode: FocusModeKind;
+  /** Monitor name kept free in workspace mode; "" = OS primary display. */
+  focus_workspace_monitor: string;
   sync_interval_secs: number;
   deploy: DeployConfig;
 }
@@ -122,9 +126,15 @@ export interface DeployConfig {
   expose_public: boolean;
 }
 
+/** "workspace": clock on every screen except the workspace one. "lock_all": every screen. */
+export type FocusModeKind = "workspace" | "lock_all";
+
 export interface FocusStatus {
   active: boolean;
   started_at: string | null;
+  lock_all: boolean;
+  /** Monitors covered by a clock overlay. */
+  covered: number;
 }
 
 export interface MonitorInfo {
@@ -135,7 +145,10 @@ export interface MonitorInfo {
   width: number;
   height: number;
   scale_factor: number;
+  /** OS primary display. */
   is_primary: boolean;
+  /** Left free in workspace mode (per current settings). */
+  is_workspace: boolean;
 }
 
 export interface Subtask {
@@ -188,4 +201,32 @@ export interface ApplyResult {
   applied: number;
   skipped: number;
   errors: string[];
+}
+
+// ---- AI planning assistant (ai_assist) ----
+
+export type AssistKind = "create_goal" | "create_milestone" | "create_block";
+
+/** `goal` is an existing goal id or the `ref` of a create_goal earlier in the list. */
+export interface AssistAction {
+  kind: AssistKind;
+  ref: string | null;
+  goal: string | null;
+  title: string;
+  category: string | null;
+  target_weekly_hours: number | null;
+  date: string | null;
+  start_time: string | null;
+  end_time: string | null;
+}
+
+export interface AssistResponse {
+  message: string;
+  actions: AssistAction[];
+  warnings: string[];
+}
+
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
 }

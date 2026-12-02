@@ -51,7 +51,8 @@ export const api = {
   saveSettings: (settings: T.Settings) => invoke<T.Settings>("save_settings", { settings }),
 
   // focus chamber
-  enterFocus: () => invoke<T.FocusStatus>("enter_focus"),
+  /** lockAll: undefined = the configured default mode. */
+  enterFocus: (lockAll?: boolean) => invoke<T.FocusStatus>("enter_focus", { lock_all: lockAll ?? null }),
   exitFocus: () => invoke<T.FocusStatus>("exit_focus"),
   getFocusStatus: () => invoke<T.FocusStatus>("get_focus_status"),
   listMonitors: () => invoke<T.MonitorInfo[]>("list_monitors"),
@@ -62,6 +63,9 @@ export const api = {
     invoke<T.ProposedBlock[]>("synthesize_schedule", { date, tasks }),
   generateDailyReview: (date: string) => invoke<string>("generate_daily_review", { date }),
   checkClaudeCli: () => invoke<T.ClaudeStatus>("check_claude_cli"),
+  /** Free-form planning request; returns proposed (not yet applied) actions. */
+  aiAssist: (prompt: string, date: string, history: T.ChatTurn[]) =>
+    invoke<T.AssistResponse>("ai_assist", { prompt, date, history }),
 
   // sync
   syncStatus: () => invoke<T.SyncStatus>("sync_status"),

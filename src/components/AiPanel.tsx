@@ -3,6 +3,10 @@ import type { JSX, ReactNode } from "react";
 import { api, errorMessage } from "../lib/api";
 import type { ClaudeStatus, Goal, Priority, ProposedBlock, Subtask } from "../lib/types";
 import { durationLabel } from "../lib/time";
+import { AiPlan } from "./AiPlan";
+import { ResizeHandle, usePersistentSize } from "./ResizeHandle";
+
+const maxPanelWidth = () => Math.max(420, window.innerWidth - 120);
 
 export interface AiPanelProps {
   open: boolean;
@@ -14,7 +18,7 @@ export interface AiPanelProps {
   onError: (message: string) => void;
 }
 
-type Tab = "decompose" | "schedule" | "review";
+type Tab = "plan" | "decompose" | "schedule" | "review";
 type RowState = "pending" | "done" | "skipped";
 
 interface SubtaskRow extends Subtask {
@@ -143,7 +147,8 @@ function useElapsed(running: boolean): number {
 export function AiPanel(props: AiPanelProps): JSX.Element | null {
   const { open, onClose, date, goals, initialGoal, onChanged, onError } = props;
 
-  const [tab, setTab] = useState<Tab>("decompose");
+  const [tab, setTab] = useState<Tab>("plan");
+  const [width, setWidth, resetWidth] = usePersistentSize("ai-panel", 560, 420, maxPanelWidth);
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -213,6 +218,8 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
       setSubtasks([]);
       setProposed([]);
       void runDecompose(initialGoal.title);
+    } else {
+      setTab("plan");
     }
     return () => {
       alive = false;
@@ -332,16 +339,24 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
   );
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <aside
+      aria-label="AI Assistant"
+      className="absolute inset-y-0 right-0 z-50 flex max-w-full flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl shadow-black/60"
+      style={{ width }}
     >
-      <div className="flex max-h-full w-[640px] max-w-full flex-col rounded-lg border border-line-strong bg-surface-1 shadow-2xl">
+      <ResizeHandle
+        axis="x"
+        direction={-1}
+        size={width}
+        onResize={setWidth}
+        onReset={resetWidth}
+        label="Resize AI panel"
+        className="absolute inset-y-0 -left-[3px]"
+      />
+      <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <div className="flex items-center gap-3">
-            <span className="text-sm font-bold text-fg">AI Assistant</span>
+            <span className="text-[1.125rem] font-semibold text-zinc-200">AI</span>
             <span className="flex items-center gap-1.5 text-xs text-fg-muted">
               <span
                 className={`inline-block h-2 w-2 rounded-full ${
@@ -361,11 +376,15 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
         </div>
 
         <div className="flex border-b border-line px-2">
+          {tabBtn("plan", "Plan")}
           {tabBtn("decompose", "Decompose")}
           {tabBtn("schedule", "Schedule")}
           {tabBtn("review", "Daily review")}
         </div>
 
+        {tab === "plan" ? (
+          <AiPlan date={date} goals={goals} onChanged={onChanged} onError={onError} />
+        ) : (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
           {tab === "decompose" && (
             <div className="space-y-3">
@@ -617,7 +636,8 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
             </div>
           )}
         </div>
+        )}
       </div>
-    </div>
+    </aside>
   );
 }

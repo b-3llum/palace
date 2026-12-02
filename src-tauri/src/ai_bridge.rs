@@ -92,11 +92,17 @@ fn not_found_message() -> String {
 }
 
 async fn run_claude(settings: &SettingsStore, prompt: &str) -> CmdResult<String> {
+    run_claude_min(settings, prompt, 5).await
+}
+
+/// Like `run_claude`, but never waits less than `min_secs` (multi-step planning
+/// prompts routinely need longer than the default 30 s).
+pub(crate) async fn run_claude_min(settings: &SettingsStore, prompt: &str, min_secs: u64) -> CmdResult<String> {
     let cfg = settings.get();
     let Some(path) = resolve_claude(&cfg.claude_path) else {
         return Err(AppError(not_found_message()));
     };
-    let timeout = Duration::from_secs(cfg.ai_timeout_secs.max(5));
+    let timeout = Duration::from_secs(cfg.ai_timeout_secs.max(min_secs));
     run_claude_at(&path, prompt, timeout).await
 }
 

@@ -1,3 +1,4 @@
+mod ai_assist;
 mod ai_bridge;
 mod crud;
 mod db;
@@ -78,6 +79,7 @@ pub fn run() {
             ai_bridge::synthesize_schedule,
             ai_bridge::generate_daily_review,
             ai_bridge::check_claude_cli,
+            ai_assist::ai_assist,
             // sync
             sync::sync_status,
             sync::sync_pending_changes,

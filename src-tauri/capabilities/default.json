@@ -1,10 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for the main window and blackout overlays",
+  "description": "Capabilities for the main window and focus overlays",
   "windows": [
     "main",
-    "blackout-*"
+    "focus-overlay-*"
   ],
   "permissions": [
     "core:default",
