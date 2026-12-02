@@ -25,8 +25,7 @@ function readLS(key: string): string {
   }
 }
 
-const btn =
-  "border border-line rounded px-2 py-0.5 text-xs text-fg-muted hover:text-fg hover:border-line-strong bg-surface-2";
+const btn = "px-1.5 py-0.5 text-[12px] text-zinc-500 hover:text-zinc-300 transition-all duration-150 ease-out";
 
 export function Scratchpad({ vaultName, onError, onOpenSettings }: ScratchpadProps): JSX.Element {
   const [text, setText] = useState<string>(() => readLS(KEY));
@@ -106,13 +105,16 @@ export function Scratchpad({ vaultName, onError, onOpenSettings }: ScratchpadPro
   }
 
   return (
-    <div className="border-t border-line-strong bg-surface-1 flex flex-col shrink-0">
-      <div className="h-7 flex items-center gap-2 px-3 text-xs">
-        <button onClick={toggle} className="flex items-center gap-1.5 text-fg-muted hover:text-fg" aria-expanded={open}>
+    <div className="border-t border-zinc-800 bg-surface-1 flex flex-col shrink-0">
+      <div className="h-8 flex items-center gap-2 px-3 text-[12px]">
+        <button
+          onClick={toggle}
+          className="flex items-center gap-1.5 text-zinc-500 hover:text-zinc-300 transition-all duration-150 ease-out"
+          aria-expanded={open}
+        >
           <span>{open ? "▾" : "▸"}</span>
-          <span className="font-semibold">Scratchpad</span>
+          <span>Scratchpad · {text.length} chars</span>
         </button>
-        <span className="text-fg-dim">{text.length} chars</span>
         <div className="flex-1 flex items-center gap-2 justify-end min-w-0">
           {feedback && <span className="text-ok">{feedback}</span>}
           {linkMode && vaultName ? (
@@ -126,9 +128,9 @@ export function Scratchpad({ vaultName, onError, onOpenSettings }: ScratchpadPro
                   else if (e.key === "Escape") setLinkMode(false);
                 }}
                 placeholder="Note file name"
-                className="bg-surface-0 border border-line rounded px-1.5 py-0.5 text-xs text-fg w-56 focus:outline-none focus:border-accent"
+                className="rounded px-1.5 py-0.5 text-[13px] text-zinc-200 w-56"
               />
-              <button className={`${btn} text-accent`} onClick={() => void confirmLink()}>
+              <button className={`${btn} text-cyan-500`} onClick={() => void confirmLink()}>
                 Copy
               </button>
               <button className={btn} onClick={() => setLinkMode(false)}>
@@ -169,7 +171,7 @@ export function Scratchpad({ vaultName, onError, onOpenSettings }: ScratchpadPro
           onChange={(e) => setText(e.target.value)}
           placeholder="Quick notes..."
           spellCheck={false}
-          className="h-[192px] resize-none bg-surface-0 text-fg text-sm p-3 border-t border-line focus:outline-none placeholder:text-fg-dim"
+          className="h-[200px] max-h-[200px] overflow-y-auto resize-none bg-transparent focus:bg-transparent focus:shadow-none border-0 border-t border-zinc-800 rounded-none text-zinc-300 text-[13px] p-3"
         />
       )}
     </div>

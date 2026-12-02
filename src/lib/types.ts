@@ -106,6 +106,20 @@ export interface Settings {
   claude_path: string;
   ai_timeout_secs: number;
   focus_shortcut: string;
+  sync_interval_secs: number;
+  deploy: DeployConfig;
+}
+
+/** Last-used values of Settings → Server Deploy (the secret lives in `sync_token`). */
+export interface DeployConfig {
+  host: string;
+  user: string;
+  port: number;
+  key_path: string;
+  deploy_dir: string;
+  server_port: number;
+  /** Bind the sync port on 0.0.0.0 (plain HTTP). false = 127.0.0.1 only. */
+  expose_public: boolean;
 }
 
 export interface FocusStatus {

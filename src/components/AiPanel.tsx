@@ -41,7 +41,7 @@ const btn =
 const btnPrimary =
   "rounded bg-accent-strong px-3 py-1 text-xs text-white hover:bg-accent disabled:cursor-not-allowed disabled:opacity-40";
 const input =
-  "rounded border border-line bg-surface-2 px-2 py-1 text-xs text-fg outline-none focus:border-line-strong";
+  "rounded px-2 py-1 text-[13px] text-fg";
 
 function Spinner({ label, seconds }: { label: string; seconds: number }): JSX.Element {
   return (

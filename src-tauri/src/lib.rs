@@ -1,6 +1,7 @@
 mod ai_bridge;
 mod crud;
 mod db;
+mod deploy;
 mod focus;
 mod models;
 mod settings;
@@ -82,6 +83,9 @@ pub fn run() {
             sync::sync_pending_changes,
             sync::sync_mark_pushed,
             sync::sync_apply_remote,
+            // server deploy
+            deploy::deploy_server,
+            deploy::check_server_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Palace");

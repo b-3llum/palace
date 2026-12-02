@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { JSX, PointerEvent as ReactPointerEvent } from "react";
 import { api, errorMessage } from "../lib/api";
-import { goalColor, withAlpha } from "../lib/colors";
+import { categoryColor, withAlpha } from "../lib/colors";
 import { isMilestoneDrag, readMilestoneDrag } from "../lib/dnd";
 import {
   DAY_END_MIN,
@@ -28,7 +28,7 @@ export interface TimeBlockMatrixProps {
   onError: (message: string) => void;
 }
 
-const SLOT_PX = 28;
+const SLOT_PX = 34;
 const PX_PER_MIN = SLOT_PX / SLOT_MIN;
 const SLOT_COUNT = (DAY_END_MIN - DAY_START_MIN) / SLOT_MIN;
 const TOTAL_PX = SLOT_COUNT * SLOT_PX;
@@ -285,14 +285,14 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
     <div ref={scrollRef} className="relative h-full overflow-y-auto overflow-x-hidden bg-surface-0 text-fg">
       <div className="relative flex" style={{ height: TOTAL_PX }}>
         {/* gutter */}
-        <div className="relative w-12 shrink-0 border-r border-line bg-surface-1">
+        <div className="relative w-10 shrink-0">
           {Array.from({ length: SLOT_COUNT }, (_, i) => {
             const m = slotStart(i);
             if (m % 60 !== 0) return null;
             return (
               <div
                 key={i}
-                className="absolute right-1.5 -translate-y-1/2 text-[10px] text-fg-dim"
+                className="absolute right-1 -translate-y-1/2 text-[12px] leading-none text-zinc-600"
                 style={{ top: i * SLOT_PX === 0 ? 7 : i * SLOT_PX }}
               >
                 {toHHMM(m)}
@@ -309,9 +309,9 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
               <div
                 key={i}
                 title={`Add block at ${toHHMM(slotStart(i))}`}
-                className={`absolute inset-x-0 cursor-pointer border-t ${
-                  hourLine ? "border-line-strong" : "border-line border-dashed"
-                } ${dropSlot === i ? "bg-accent/25" : "hover:bg-surface-1"}`}
+                className={`group absolute inset-x-0 flex cursor-pointer items-center justify-center border-t transition-all duration-150 ease-out ${
+                  hourLine ? "border-zinc-700" : "border-zinc-800/50"
+                } ${dropSlot === i ? "bg-accent/25" : "hover:bg-zinc-800/30"}`}
                 style={{ top: i * SLOT_PX, height: SLOT_PX }}
                 onClick={() => void createAtSlot(i)}
                 onDragOver={(e) => {
@@ -322,17 +322,21 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
                 }}
                 onDragLeave={() => setDropSlot((cur) => (cur === i ? null : cur))}
                 onDrop={(e) => void dropAtSlot(e, i)}
-              />
+              >
+                <span className="pointer-events-none text-[14px] leading-none text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                  +
+                </span>
+              </div>
             );
           })}
 
           {/* now line */}
           {isToday && now >= DAY_START_MIN && now <= DAY_END_MIN && (
             <div
-              className="pointer-events-none absolute inset-x-0 z-20 h-px bg-accent"
+              className="pointer-events-none absolute inset-x-0 z-20 h-0.5 -translate-y-px bg-cyan-500"
               style={{ top: yOf(now) }}
             >
-              <span className="absolute -left-1 -top-[3px] h-[7px] w-[7px] rounded-full bg-accent" />
+              <span className="absolute -left-1 -top-[3px] h-2 w-2 rounded-full bg-cyan-500" />
             </div>
           )}
 
@@ -341,9 +345,9 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
             {blocks.map((b) => {
               const { s, e } = times(b);
               const pl = placements.get(b.id) ?? { col: 0, cols: 1 };
-              const color = goalColor(b.goal_id);
+              const color = categoryColor(b.goal_id ? goalsById.get(b.goal_id)?.category : null);
               const h = Math.max(12, (e - s) * PX_PER_MIN - 1);
-              const compact = h < 42;
+              const compact = h < 52;
               const bl = linksByBlock.get(b.id) ?? [];
               const goal = b.goal_id ? goalsById.get(b.goal_id) : undefined;
               const startHM = toHHMM(s);
@@ -354,8 +358,8 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
                   key={b.id}
                   data-block-card
                   onClick={() => setEditingId((cur) => (cur === b.id ? null : b.id))}
-                  className={`pointer-events-auto absolute cursor-pointer overflow-hidden rounded-sm border-l-[3px] px-1.5 text-[11px] leading-4 ${
-                    dragging || editingId === b.id ? "z-10 ring-1 ring-accent" : "z-[5]"
+                  className={`pointer-events-auto absolute cursor-pointer overflow-hidden rounded-sm border-l-[3px] px-2 text-[12px] leading-5 transition-[opacity,box-shadow] duration-150 ease-out ${
+                    dragging || editingId === b.id ? "z-10 ring-1 ring-cyan-500/50" : "z-[5]"
                   } ${b.completed ? "opacity-60" : ""}`}
                   style={{
                     top: yOf(s),
@@ -363,7 +367,7 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
                     left: `calc(${(pl.col / pl.cols) * 100}% + 2px)`,
                     width: `calc(${100 / pl.cols}% - 4px)`,
                     borderLeftColor: color,
-                    background: withAlpha(color, 0.15),
+                    background: `linear-gradient(${withAlpha(color, 0.05)}, ${withAlpha(color, 0.05)}), rgb(24 24 27 / 0.8)`,
                   }}
                 >
                   <div
@@ -388,7 +392,7 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
                     >
                       ✓
                     </button>
-                    <span className={`truncate font-semibold ${b.completed ? "line-through text-fg-muted" : "text-fg"}`}>
+                    <span className={`truncate text-[14px] font-medium ${b.completed ? "line-through text-zinc-500" : "text-zinc-300"}`}>
                       {b.task_name}
                     </span>
                     {compact && bl.length > 0 && (
@@ -399,10 +403,10 @@ export function TimeBlockMatrix({ date, blocks, links, goals, onChanged, onError
                   </div>
                   {!compact && (
                     <>
-                      <div className="truncate text-[10px] text-fg-muted">
+                      <div className="truncate text-[12px] text-zinc-500">
                         {startHM}–{endHM} · {durationLabel(startHM, endHM)}
                       </div>
-                      {goal && h >= 56 && <div className="truncate text-[10px] text-fg-dim">{goal.title}</div>}
+                      {goal && h >= 72 && <div className="truncate text-[12px] text-zinc-500">{goal.title}</div>}
                       {bl.length > 0 && (
                         <div className="mt-0.5">
                           <LinkChips links={bl} onError={onError} />

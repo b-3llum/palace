@@ -34,3 +34,20 @@ export function withAlpha(hex: string, alpha: number): string {
     .padStart(2, "0");
   return `${hex}${a}`;
 }
+
+const CATEGORY_COLORS: Record<string, string> = {
+  systems: "#06b6d4",
+  coding: "#8b5cf6",
+  analytics: "#f59e0b",
+  "deep work": "#f43f5e",
+  reading: "#10b981",
+};
+
+export const GENERAL_CATEGORY_COLOR = "#71717a";
+
+/** Category accent color (case-insensitive; "deep-work"/"deepwork"/"deep_work" accepted). */
+export function categoryColor(category: string | null | undefined): string {
+  const key = (category ?? "").trim().toLowerCase().replace(/[-_]/g, " ");
+  if (key === "deepwork") return CATEGORY_COLORS["deep work"];
+  return CATEGORY_COLORS[key] ?? GENERAL_CATEGORY_COLOR;
+}

@@ -7,9 +7,13 @@ services:
       SYNC_SECRET_KEY: ${SYNC_SECRET_KEY:?set SYNC_SECRET_KEY in .env or the environment}
       DATABASE_URL: ${DATABASE_URL:-sqlite:////data/palace-sync.db}
     ports:
-      - "${SERVER_PORT:-8787}:${SERVER_PORT:-8787}"
+      # Loopback by default: the API is plain HTTP. Set BIND_ADDR=0.0.0.0 only on a
+      # trusted LAN, or put a TLS reverse proxy / tunnel in front.
+      - "${BIND_ADDR:-127.0.0.1}:${SERVER_PORT:-8787}:${SERVER_PORT:-8787}"
     volumes:
-      - palace-sync-data:/data
+      # Named volume by default; set DATA_DIR=./data for a host directory
+      # (must be owned by uid 10001, the container user).
+      - ${DATA_DIR:-palace-sync-data}:/data
 
 volumes:
   palace-sync-data:

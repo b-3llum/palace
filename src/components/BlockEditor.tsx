@@ -17,7 +17,7 @@ export interface BlockEditorProps {
 }
 
 const FIELD =
-  "w-full rounded border border-line bg-surface-0 px-1.5 py-1 text-xs text-fg outline-none focus:border-accent";
+  "w-full rounded px-1.5 py-1 text-[13px] text-fg";
 const BTN =
   "rounded border border-line-strong bg-surface-2 px-2 py-1 text-xs text-fg-muted hover:text-fg disabled:opacity-50";
 

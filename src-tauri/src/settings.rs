@@ -27,6 +27,10 @@ pub struct Settings {
     /// Global shortcut that toggles focus mode from anywhere.
     /// Plain `F` is handled in-app only (a global bare `F` would swallow the key system-wide).
     pub focus_shortcut: String,
+    /// Seconds between background push+pull cycles.
+    pub sync_interval_secs: u64,
+    /// Last-used values of Settings → Server Deploy.
+    pub deploy: DeployConfig,
 }
 
 impl Default for Settings {
@@ -39,6 +43,36 @@ impl Default for Settings {
             claude_path: String::new(),
             ai_timeout_secs: 30,
             focus_shortcut: "Ctrl+Alt+F".into(),
+            sync_interval_secs: 60,
+            deploy: DeployConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeployConfig {
+    pub host: String,
+    pub user: String,
+    pub port: u16,
+    pub key_path: String,
+    pub deploy_dir: String,
+    pub server_port: u16,
+    /// Bind the sync port on all interfaces (plain HTTP). Off = 127.0.0.1 only,
+    /// reach it through an SSH tunnel or a TLS reverse proxy.
+    pub expose_public: bool,
+}
+
+impl Default for DeployConfig {
+    fn default() -> Self {
+        DeployConfig {
+            host: String::new(),
+            user: "root".into(),
+            port: 22,
+            key_path: "~/.ssh/id_ed25519".into(),
+            deploy_dir: "/opt/palace-sync".into(),
+            server_port: 8080,
+            expose_public: false,
         }
     }
 }

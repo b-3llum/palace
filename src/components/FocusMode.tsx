@@ -91,7 +91,7 @@ export function FocusMode({ startedAt }: FocusModeProps): JSX.Element {
       <div className="mt-10 text-center">
         {active ? (
           <>
-            <div className="text-3xl text-white">{active.task_name}</div>
+            <div className="text-[2.5rem] leading-tight text-white">{active.task_name}</div>
             <div className="mt-2 text-sm text-fg-dim">
               {active.start_time} – {active.end_time}
             </div>

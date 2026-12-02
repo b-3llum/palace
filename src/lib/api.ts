@@ -70,7 +70,31 @@ export const api = {
   syncMarkPushed: (up_to_seq: number) => invoke<T.SyncStatus>("sync_mark_pushed", { up_to_seq }),
   syncApplyRemote: (changes: T.IncomingChange[], pulled_at: string) =>
     invoke<T.ApplyResult>("sync_apply_remote", { changes, pulled_at }),
+
+  // server deploy (shells out to ssh/scp; output also streams as DEPLOY_LOG_EVENT)
+  deployServer: (cfg: T.DeployConfig, secret_key: string) =>
+    invoke<string>("deploy_server", {
+      host: cfg.host,
+      user: cfg.user,
+      port: cfg.port,
+      key_path: cfg.key_path,
+      deploy_dir: cfg.deploy_dir,
+      server_port: cfg.server_port,
+      secret_key,
+      expose_public: cfg.expose_public,
+    }),
+  checkServerStatus: (cfg: T.DeployConfig) =>
+    invoke<string>("check_server_status", {
+      host: cfg.host,
+      user: cfg.user,
+      port: cfg.port,
+      key_path: cfg.key_path,
+      deploy_dir: cfg.deploy_dir,
+    }),
 };
+
+/** One line of deploy / status output (payload: string). */
+export const DEPLOY_LOG_EVENT = "deploy-log";
 
 /** Event emitted by the backend whenever focus mode starts or ends (payload: FocusStatus). */
 export const FOCUS_EVENT = "focus-changed";
