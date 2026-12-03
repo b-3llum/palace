@@ -17,7 +17,10 @@ use crate::db::{now_iso, CmdResult, Db};
 const SYNC_TABLES: &[(&str, &[&str])] = &[
     (
         "goals",
-        &["id", "title", "category", "target_weekly_hours", "status", "created_at", "updated_at", "deleted_at"],
+        &[
+            "id", "title", "category", "target_weekly_hours", "status", "created_at", "updated_at",
+            "deleted_at", "notes", "snapshot",
+        ],
     ),
     (
         "milestones",
@@ -40,6 +43,10 @@ const SYNC_TABLES: &[(&str, &[&str])] = &[
             "id", "task_name", "goal_id", "milestone_id", "start_time", "end_time", "recurrence",
             "days_of_week", "active", "created_at", "updated_at", "deleted_at",
         ],
+    ),
+    (
+        "block_tags",
+        &["id", "block_id", "tag", "created_at", "updated_at", "deleted_at"],
     ),
 ];
 
@@ -300,9 +307,9 @@ mod tests {
     #[test]
     fn apply_upserts_and_respects_lww() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(include_str!("../migrations/001_core_tables.sql")).unwrap();
-        conn.execute_batch(include_str!("../migrations/002_links_milestones_sync_cursors.sql")).unwrap();
-        conn.execute_batch(include_str!("../migrations/003_recurring_blocks.sql")).unwrap();
+        for sql in crate::db::all_migrations_sql() {
+            conn.execute_batch(sql).unwrap();
+        }
         let mk = |title: &str, ts: &str| IncomingChange {
             entity: "goals".into(),
             entity_id: "g1".into(),

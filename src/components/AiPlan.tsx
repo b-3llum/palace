@@ -10,6 +10,8 @@ export interface AiPlanProps {
   goals: Goal[];
   onChanged: () => void | Promise<void>;
   onError: (message: string) => void;
+  /** Reports the draft and conversation so the panel can estimate the prompt size. */
+  onContextChange?: (prompt: string, history: ChatTurn[]) => void;
 }
 
 type RowState = "pending" | "done" | "failed";
@@ -44,7 +46,7 @@ function shortDate(d: string): string {
   return new Date(y, m - 1, day).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 }
 
-export function AiPlan({ date, goals, onChanged, onError }: AiPlanProps): JSX.Element {
+export function AiPlan({ date, goals, onChanged, onError, onContextChange }: AiPlanProps): JSX.Element {
   const [input, setInput] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
@@ -56,6 +58,13 @@ export function AiPlan({ date, goals, onChanged, onError }: AiPlanProps): JSX.El
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    onContextChange?.(
+      input,
+      turns.map((t) => ({ role: t.role, content: t.content })),
+    );
+  }, [input, turns, onContextChange]);
 
   useEffect(() => {
     const el = listRef.current;

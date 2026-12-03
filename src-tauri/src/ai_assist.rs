@@ -226,62 +226,66 @@ fn validate_actions(raw: &[Value], goals: &[GoalRef], warnings: &mut Vec<String>
 // command
 // ---------------------------------------------------------------------
 
-#[tauri::command(rename_all = "snake_case")]
-pub async fn ai_assist(
-    db: State<'_, Db>,
-    settings: State<'_, SettingsStore>,
-    prompt: String,
-    date: String,
-    history: Option<Vec<ChatTurn>>,
-) -> CmdResult<AssistResponse> {
-    let prompt = prompt.trim().to_string();
-    if prompt.is_empty() {
-        return err("prompt is empty");
-    }
-    validate_date(&date)?;
-    let start = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d")?;
+/// Goal notes longer than this are cut in the prompt.
+const MAX_NOTES_CHARS: usize = 1500;
 
-    // Context snapshot.
-    let (goals, goals_json, milestones_json, schedule_json) = {
-        let conn = db.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, title, category, target_weekly_hours, status FROM goals
-             WHERE deleted_at IS NULL AND status IN ('active','paused') ORDER BY created_at",
-        )?;
-        let rows: Vec<(String, String, String, f64, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<Result<_, _>>()?;
-        let goals: Vec<GoalRef> = rows.iter().map(|r| GoalRef { id: r.0.clone(), title: r.1.clone() }).collect();
-        let goals_json: Vec<Value> = rows
-            .iter()
-            .map(|r| json!({"id": r.0, "title": r.1, "category": r.2, "target_weekly_hours": r.3, "status": r.4}))
-            .collect();
+/// Builds the full prompt sent to Claude (also used by estimate_ai_context).
+fn build_prompt(
+    conn: &rusqlite::Connection,
+    prompt: &str,
+    date: &str,
+    history: &[ChatTurn],
+) -> CmdResult<(String, Vec<GoalRef>)> {
+    validate_date(date)?;
+    let start = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
 
-        let mut stmt = conn.prepare(
-            "SELECT m.goal_id, m.title FROM milestones m JOIN goals g ON g.id = m.goal_id
-             WHERE m.deleted_at IS NULL AND m.completed = 0 AND g.deleted_at IS NULL
-             ORDER BY m.goal_id, m.sort_order",
-        )?;
-        let milestones_json: Vec<Value> = stmt
-            .query_map(params![], |r| Ok(json!({"goal_id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?})))?
-            .collect::<Result<_, _>>()?;
-
-        let mut schedule = Vec::new();
-        for d in 0..PLAN_DAYS {
-            let day = (start + chrono::Duration::days(d)).format("%Y-%m-%d").to_string();
-            for b in blocks_for_date(&conn, &day)? {
-                schedule.push(json!({
-                    "date": b.date, "start_time": b.start_time, "end_time": b.end_time,
-                    "task_name": b.task_name, "goal_id": b.goal_id, "completed": b.completed,
-                }));
+    let mut stmt = conn.prepare(
+        "SELECT id, title, category, target_weekly_hours, status, COALESCE(notes, '') FROM goals
+         WHERE deleted_at IS NULL AND status IN ('active','paused') ORDER BY created_at",
+    )?;
+    let rows: Vec<(String, String, String, f64, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<Result<_, _>>()?;
+    let goals: Vec<GoalRef> = rows.iter().map(|r| GoalRef { id: r.0.clone(), title: r.1.clone() }).collect();
+    let goals_json: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut g = json!({"id": r.0, "title": r.1, "category": r.2, "target_weekly_hours": r.3, "status": r.4});
+            let notes = r.5.trim();
+            if !notes.is_empty() {
+                let mut cut: String = notes.chars().take(MAX_NOTES_CHARS).collect();
+                if cut.len() < notes.len() {
+                    cut.push('…');
+                }
+                g["notes"] = json!(cut);
             }
+            g
+        })
+        .collect();
+
+    let mut stmt = conn.prepare(
+        "SELECT m.goal_id, m.title FROM milestones m JOIN goals g ON g.id = m.goal_id
+         WHERE m.deleted_at IS NULL AND m.completed = 0 AND g.deleted_at IS NULL
+         ORDER BY m.goal_id, m.sort_order",
+    )?;
+    let milestones_json: Vec<Value> = stmt
+        .query_map(params![], |r| Ok(json!({"goal_id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?})))?
+        .collect::<Result<_, _>>()?;
+
+    let mut schedule_json = Vec::new();
+    for d in 0..PLAN_DAYS {
+        let day = (start + chrono::Duration::days(d)).format("%Y-%m-%d").to_string();
+        for b in blocks_for_date(conn, &day)? {
+            schedule_json.push(json!({
+                "date": b.date, "start_time": b.start_time, "end_time": b.end_time,
+                "task_name": b.task_name, "goal_id": b.goal_id, "completed": b.completed,
+            }));
         }
-        (goals, goals_json, milestones_json, schedule)
-    };
+    }
 
     let now = chrono::Local::now();
     let mut convo = String::new();
-    for turn in history.unwrap_or_default().iter().rev().take(8).rev() {
+    for turn in history.iter().rev().take(8).rev() {
         let who = if turn.role == "assistant" { "Assistant" } else { "User" };
         convo.push_str(&format!("{who}: {}\n", turn.content.trim()));
     }
@@ -289,9 +293,9 @@ pub async fn ai_assist(
     let full_prompt = format!(
         "You are the planning assistant inside Palace, a personal goal & time-blocking app.\n\
          Today is {today} ({weekday}), local time {time}. The user is looking at {date}.\n\n\
-         Current goals (JSON): {goals}\n\
+         Current goals (JSON; \"notes\" are the user's own notes on a goal): {goals}\n\
          Open milestones (JSON): {milestones}\n\
-         Schedule blocks for {date} and the following {extra} days (JSON): {schedule}\n\n\
+         Schedule blocks for {date} and the following {extra} days (JSON; end_time <= start_time means the block ends the next day): {schedule}\n\n\
          {convo_hdr}{convo}\
          User request: {prompt}\n\n\
          Reply with ONLY a JSON object, no markdown fences:\n\
@@ -315,6 +319,47 @@ pub async fn ai_assist(
         extra = PLAN_DAYS - 1,
         convo_hdr = if convo.is_empty() { "" } else { "Conversation so far:\n" },
     );
+    Ok((full_prompt, goals))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextEstimate {
+    pub chars: usize,
+    /// ~4 characters per token.
+    pub tokens: usize,
+}
+
+/// Size of the prompt ai_assist would send for this request, without calling Claude.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn estimate_ai_context(
+    db: State<'_, Db>,
+    prompt: Option<String>,
+    date: String,
+    history: Option<Vec<ChatTurn>>,
+) -> CmdResult<ContextEstimate> {
+    let conn = db.lock();
+    let prompt = prompt.unwrap_or_default();
+    let (full, _) = build_prompt(&conn, prompt.trim(), &date, &history.unwrap_or_default())?;
+    let chars = full.chars().count();
+    Ok(ContextEstimate { chars, tokens: chars.div_ceil(4) })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ai_assist(
+    db: State<'_, Db>,
+    settings: State<'_, SettingsStore>,
+    prompt: String,
+    date: String,
+    history: Option<Vec<ChatTurn>>,
+) -> CmdResult<AssistResponse> {
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() {
+        return err("prompt is empty");
+    }
+    let (full_prompt, goals) = {
+        let conn = db.lock();
+        build_prompt(&conn, &prompt, &date, &history.unwrap_or_default())?
+    };
 
     let raw = run_claude_min(&settings, &full_prompt, MIN_TIMEOUT_SECS).await?;
     let Some(obj) = extract_json_object(&raw) else {

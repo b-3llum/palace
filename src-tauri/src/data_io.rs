@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use tauri::State;
 
 use crate::crud::{
-    fetch_live, insert_block, insert_template, non_empty, query_all, validate_block, validate_goal,
-    validate_link, validate_template,
+    attach_tags, fetch_live, insert_block, insert_goal, insert_template, non_empty, query_all,
+    validate_block, validate_goal, validate_link, validate_template, write_tags,
 };
 use crate::db::{err, log_change, now_iso, CmdResult, Db, Op};
 use crate::models::*;
@@ -60,12 +60,14 @@ pub fn build_export(conn: &Connection) -> CmdResult<Value> {
         [],
         BlockTemplate::from_row,
     )?;
-    let blocks = query_all(
+    // Tags ride along inside each block (`tags`), not as a table of their own.
+    let mut blocks = query_all(
         conn,
         &format!("SELECT {BLOCK_COLS} FROM schedule_blocks WHERE deleted_at IS NULL ORDER BY date, start_time"),
         [],
         ScheduleBlock::from_row,
     )?;
+    attach_tags(conn, &mut blocks)?;
     let link_cols = LINK_COLS.split(", ").map(|c| format!("l.{c}")).collect::<Vec<_>>().join(", ");
     let links = query_all(
         conn,
@@ -178,12 +180,7 @@ pub fn apply_import(tx: &Transaction<'_>, client_id: &str, doc: &Value) -> CmdRe
     for g in rows::<Goal>(doc, "goals", &mut errors) {
         import_row(tx, client_id, "goals", &g.id.clone(), &g, &mut res, || {
             validate_goal(&g)?;
-            tx.execute(
-                "INSERT INTO goals (id, title, category, target_weekly_hours, status, created_at, updated_at, deleted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![g.id, g.title, g.category, g.target_weekly_hours, g.status, g.created_at, g.updated_at, g.deleted_at],
-            )?;
-            Ok(())
+            insert_goal(tx, &g)
         })?;
     }
 
@@ -218,10 +215,16 @@ pub fn apply_import(tx: &Transaction<'_>, client_id: &str, doc: &Value) -> CmdRe
         detach(tx, "goals", &mut b.goal_id, &mut res.detached)?;
         detach(tx, "milestones", &mut b.milestone_id, &mut res.detached)?;
         detach(tx, "block_templates", &mut b.template_id, &mut res.detached)?;
+        let is_new = !exists(tx, "schedule_blocks", &b.id)?;
         import_row(tx, client_id, "schedule_blocks", &b.id.clone(), &b, &mut res, || {
             validate_block(tx, &b)?;
             insert_block(tx, &b)
         })?;
+        if is_new && !b.tags.is_empty() && exists(tx, "schedule_blocks", &b.id)? {
+            if let Err(e) = write_tags(tx, client_id, &b.id, &b.tags) {
+                res.errors.push(format!("schedule_blocks {} tags: {}", b.id, e.0));
+            }
+        }
     }
 
     for l in rows::<BlockLink>(doc, "block_links", &mut errors) {
@@ -307,9 +310,9 @@ mod tests {
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        conn.execute_batch(include_str!("../migrations/001_core_tables.sql")).unwrap();
-        conn.execute_batch(include_str!("../migrations/002_links_milestones_sync_cursors.sql")).unwrap();
-        conn.execute_batch(include_str!("../migrations/003_recurring_blocks.sql")).unwrap();
+        for sql in crate::db::all_migrations_sql() {
+            conn.execute_batch(sql).unwrap();
+        }
         conn
     }
 
@@ -323,7 +326,8 @@ mod tests {
                VALUES ('b1', '2026-12-02', '09:00', '10:00', 'g1', 'm1', 'Read', 't1');
              INSERT INTO schedule_blocks (id, date, start_time, end_time, goal_id, task_name)
                VALUES ('b2', '2026-12-01', '09:00', '10:00', 'g0', 'History');
-             INSERT INTO block_links (id, block_id, label, action_type, target_uri) VALUES ('l1', 'b1', 'docs', 'uri', 'https://x');",
+             INSERT INTO block_links (id, block_id, label, action_type, target_uri) VALUES ('l1', 'b1', 'docs', 'uri', 'https://x');
+             INSERT INTO block_tags (id, block_id, tag) VALUES ('b1#deep', 'b1', 'deep');",
         )
         .unwrap();
     }
@@ -346,7 +350,9 @@ mod tests {
         assert_eq!(res.inserted["schedule_blocks"], 2);
         assert_eq!(res.detached, 1, "b2's deleted goal reference cleared");
         let logged: i64 = dst.query_row("SELECT COUNT(*) FROM changes_log", [], |r| r.get(0)).unwrap();
-        assert_eq!(logged, 6);
+        assert_eq!(logged, 7, "6 rows + 1 tag");
+        let tag: String = dst.query_row("SELECT tag FROM block_tags WHERE block_id='b1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tag, "deep");
 
         // Second import: everything is a duplicate.
         let tx = dst.transaction().unwrap();

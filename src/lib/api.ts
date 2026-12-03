@@ -4,6 +4,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type * as T from "./types";
+import { record } from "./undo";
 
 export function errorMessage(e: unknown): string {
   if (typeof e === "string") return e;
@@ -24,7 +25,8 @@ export function announceDataChanged(): void {
   window.dispatchEvent(new Event("palace:data-changed"));
 }
 
-export const api = {
+/** Every command, unwrapped. Mutations here are NOT recorded for undo. */
+export const raw = {
   // goals
   createGoal: (goal: T.NewGoal) => invoke<T.Goal>("create_goal", { goal }),
   updateGoal: (id: string, patch: T.GoalPatch) => invoke<T.Goal>("update_goal", { id, patch }),
@@ -52,6 +54,19 @@ export const api = {
     invoke<T.ScheduleBlock[]>("list_blocks", { from: from ?? null, to: to ?? null }),
   getBlock: (id: string) => invoke<T.ScheduleBlock>("get_block", { id }),
   getBlocksForDate: (date: string) => invoke<T.ScheduleBlock[]>("get_blocks_for_date", { date }),
+  /** Copy (times, goal, milestone, tags, links) onto `date` as a fresh, uncompleted one-off block. */
+  duplicateBlock: (id: string, date: string) =>
+    invoke<T.BlockMutation>("duplicate_block", { id, date }).then(surfaceWarning),
+
+  // block tags
+  /** Replaces the block's tags; returns them normalized (lowercase, sorted). */
+  setBlockTags: (block_id: string, tags: string[]) => invoke<string[]>("set_block_tags", { block_id, tags }),
+  /** Tags in use on live blocks, most used first. */
+  listTags: () => invoke<string[]>("list_tags"),
+  getBlocksByTag: (tag: string) => invoke<T.ScheduleBlock[]>("get_blocks_by_tag", { tag }),
+
+  /** Un-deletes a soft-deleted row (and children deleted with it). Used by undo. */
+  restoreRow: (entity: RestorableEntity, id: string) => invoke<void>("restore_row", { entity, id }),
 
   // block links
   createLink: (link: T.NewLink) => invoke<T.BlockLink>("create_link", { link }),
@@ -106,6 +121,14 @@ export const api = {
   /** Free-form planning request; returns proposed (not yet applied) actions. */
   aiAssist: (prompt: string, date: string, history: T.ChatTurn[]) =>
     invoke<T.AssistResponse>("ai_assist", { prompt, date, history }),
+  /** Size of the prompt aiAssist would send (no Claude call). */
+  estimateAiContext: (prompt: string, date: string, history: T.ChatTurn[]) =>
+    invoke<T.ContextEstimate>("estimate_ai_context", { prompt, date, history }),
+
+  // obsidian
+  /** Writes `content` to {vault}/Daily Notes/{date}.md (appends under --- if it exists). Returns the path. */
+  exportToObsidian: (date: string, content: string, vault_name: string) =>
+    invoke<string>("export_to_obsidian", { date, content, vault_name }),
 
   // sync
   syncStatus: () => invoke<T.SyncStatus>("sync_status"),
@@ -136,6 +159,134 @@ export const api = {
       deploy_dir: cfg.deploy_dir,
     }),
 };
+
+export type RestorableEntity = "goals" | "milestones" | "schedule_blocks" | "block_links";
+
+// ---------------------------------------------------------------------------
+// Undo recording. Each wrapper performs the mutation through `raw` and pushes
+// an entry whose undo/redo also go through `raw` (normal CRUD commands), so
+// changes_log and sync stay consistent.
+// ---------------------------------------------------------------------------
+
+function quote(s: string): string {
+  const t = s.trim();
+  return `"${t.length > 40 ? `${t.slice(0, 39)}…` : t}"`;
+}
+
+/** The previous values of exactly the fields `patch` touches. */
+function inverseOf<P extends object>(prev: object, patch: P): P {
+  const out: Record<string, unknown> = {};
+  const before = prev as Record<string, unknown>;
+  for (const k of Object.keys(patch)) out[k] = before[k] ?? null;
+  return out as P;
+}
+
+function describeBlockPatch(p: T.BlockPatch, name: string): string {
+  const keys = Object.keys(p);
+  if (keys.length === 1 && keys[0] === "completed") return `${p.completed ? "complete" : "reopen"} ${quote(name)}`;
+  if (keys.length === 1 && keys[0] === "template_id") return `make ${quote(name)} recurring`;
+  if (keys.length && keys.every((k) => k === "start_time" || k === "end_time" || k === "date")) return `move ${quote(name)}`;
+  return `edit ${quote(name)}`;
+}
+
+function describeGoalPatch(p: T.GoalPatch, title: string): string {
+  const keys = Object.keys(p);
+  if (keys.length === 1 && keys[0] === "status") return `set ${quote(title)} to ${p.status}`;
+  if (keys.length === 1 && keys[0] === "notes") return `edit notes of ${quote(title)}`;
+  return `edit goal ${quote(title)}`;
+}
+
+const recorded = {
+  createGoal: async (goal: T.NewGoal) => {
+    const g = await raw.createGoal(goal);
+    record(`create goal ${quote(g.title)}`, () => raw.deleteGoal(g.id), () => raw.restoreRow("goals", g.id));
+    return g;
+  },
+  updateGoal: async (id: string, patch: T.GoalPatch) => {
+    const prev = await raw.getGoal(id);
+    const g = await raw.updateGoal(id, patch);
+    const back = inverseOf(prev, patch);
+    record(describeGoalPatch(patch, prev.title), () => raw.updateGoal(id, back), () => raw.updateGoal(id, patch));
+    return g;
+  },
+  deleteGoal: async (id: string) => {
+    const prev = await raw.getGoal(id);
+    await raw.deleteGoal(id);
+    record(`delete goal ${quote(prev.title)}`, () => raw.restoreRow("goals", id), () => raw.deleteGoal(id));
+  },
+
+  createMilestone: async (milestone: T.NewMilestone) => {
+    const m = await raw.createMilestone(milestone);
+    record(`add milestone ${quote(m.title)}`, () => raw.deleteMilestone(m.id), () => raw.restoreRow("milestones", m.id));
+    return m;
+  },
+  updateMilestone: async (id: string, patch: T.MilestonePatch) => {
+    const prev = await raw.getMilestone(id);
+    const m = await raw.updateMilestone(id, patch);
+    const back = inverseOf(prev, patch);
+    const label =
+      Object.keys(patch).length === 1 && patch.completed !== undefined
+        ? `${patch.completed ? "complete" : "reopen"} milestone ${quote(prev.title)}`
+        : `edit milestone ${quote(prev.title)}`;
+    record(label, () => raw.updateMilestone(id, back), () => raw.updateMilestone(id, patch));
+    return m;
+  },
+  deleteMilestone: async (id: string) => {
+    const prev = await raw.getMilestone(id);
+    await raw.deleteMilestone(id);
+    record(`delete milestone ${quote(prev.title)}`, () => raw.restoreRow("milestones", id), () => raw.deleteMilestone(id));
+  },
+
+  createBlock: async (block: T.NewBlock) => {
+    const b = await raw.createBlock(block);
+    record(`create ${quote(b.task_name)}`, () => raw.deleteBlock(b.id), () => raw.restoreRow("schedule_blocks", b.id));
+    return b;
+  },
+  duplicateBlock: async (id: string, date: string) => {
+    const b = await raw.duplicateBlock(id, date);
+    record(`duplicate ${quote(b.task_name)}`, () => raw.deleteBlock(b.id), () => raw.restoreRow("schedule_blocks", b.id));
+    return b;
+  },
+  updateBlock: async (id: string, patch: T.BlockPatch) => {
+    const prev = await raw.getBlock(id);
+    const b = await raw.updateBlock(id, patch);
+    const back = inverseOf(prev, patch);
+    record(describeBlockPatch(patch, prev.task_name), () => raw.updateBlock(id, back), () => raw.updateBlock(id, patch));
+    return b;
+  },
+  deleteBlock: async (id: string) => {
+    const prev = await raw.getBlock(id);
+    await raw.deleteBlock(id);
+    record(`delete ${quote(prev.task_name)}`, () => raw.restoreRow("schedule_blocks", id), () => raw.deleteBlock(id));
+  },
+  setBlockTags: async (block_id: string, tags: string[]) => {
+    const prev = await raw.getBlock(block_id);
+    const out = await raw.setBlockTags(block_id, tags);
+    record(`retag ${quote(prev.task_name)}`, () => raw.setBlockTags(block_id, prev.tags), () => raw.setBlockTags(block_id, out));
+    return out;
+  },
+
+  createLink: async (link: T.NewLink) => {
+    const l = await raw.createLink(link);
+    record(`add link ${quote(l.label)}`, () => raw.deleteLink(l.id), () => raw.restoreRow("block_links", l.id));
+    return l;
+  },
+  updateLink: async (id: string, patch: T.LinkPatch) => {
+    const prev = await raw.getLink(id);
+    const l = await raw.updateLink(id, patch);
+    const back = inverseOf(prev, patch);
+    record(`edit link ${quote(prev.label)}`, () => raw.updateLink(id, back), () => raw.updateLink(id, patch));
+    return l;
+  },
+  deleteLink: async (id: string) => {
+    const prev = await raw.getLink(id);
+    await raw.deleteLink(id);
+    record(`delete link ${quote(prev.label)}`, () => raw.restoreRow("block_links", id), () => raw.deleteLink(id));
+  },
+};
+
+/** The app-facing API: `raw` with undo-recorded mutations. */
+export const api = { ...raw, ...recorded };
 
 /** One line of deploy / status output (payload: string). */
 export const DEPLOY_LOG_EVENT = "deploy-log";

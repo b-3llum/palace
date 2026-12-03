@@ -8,6 +8,7 @@ mod deploy;
 mod focus;
 mod models;
 mod notify;
+mod obsidian;
 mod settings;
 mod sync;
 
@@ -75,6 +76,13 @@ pub fn run() {
             crud::list_blocks,
             crud::get_block,
             crud::get_blocks_for_date,
+            crud::duplicate_block,
+            // block tags
+            crud::set_block_tags,
+            crud::list_tags,
+            crud::get_blocks_by_tag,
+            // undo support
+            crud::restore_row,
             // block links
             crud::create_link,
             crud::update_link,
@@ -111,6 +119,9 @@ pub fn run() {
             ai_bridge::generate_daily_review,
             ai_bridge::check_claude_cli,
             ai_assist::ai_assist,
+            ai_assist::estimate_ai_context,
+            // obsidian
+            obsidian::export_to_obsidian,
             // sync
             sync::sync_status,
             sync::sync_pending_changes,

@@ -13,6 +13,23 @@ export interface Goal {
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
+  /** Free-form notes (also given to the AI planner). */
+  notes: string;
+  /** Stats frozen when the goal was last completed or archived. */
+  snapshot: GoalSnapshot | null;
+}
+export interface GoalSnapshot {
+  total_hours: number;
+  completed_blocks: number;
+  total_blocks: number;
+  /** 0..1 */
+  completion_rate: number;
+  first_block_date: string | null;
+  last_block_date: string | null;
+  milestones_completed: number;
+  milestones_total: number;
+  status: GoalStatus;
+  computed_at: string;
 }
 export interface NewGoal {
   id?: string;
@@ -20,8 +37,9 @@ export interface NewGoal {
   category?: string;
   target_weekly_hours?: number;
   status?: GoalStatus;
+  notes?: string;
 }
-export type GoalPatch = Partial<Pick<Goal, "title" | "category" | "target_weekly_hours" | "status">>;
+export type GoalPatch = Partial<Pick<Goal, "title" | "category" | "target_weekly_hours" | "status" | "notes">>;
 
 export interface Milestone {
   id: string;
@@ -57,6 +75,8 @@ export interface ScheduleBlock {
   deleted_at: string | null;
   /** Recurring template this block was generated from; null = one-off. */
   template_id: string | null;
+  /** Normalized (lowercase) tags, sorted. */
+  tags: string[];
 }
 /** create_block / update_block result: the row plus a non-fatal overlap warning. */
 export interface BlockMutation extends ScheduleBlock {
@@ -270,6 +290,12 @@ export interface AssistAction {
   date: string | null;
   start_time: string | null;
   end_time: string | null;
+}
+
+/** estimate_ai_context: size of the prompt the Plan tab would send. */
+export interface ContextEstimate {
+  chars: number;
+  tokens: number;
 }
 
 export interface AssistResponse {

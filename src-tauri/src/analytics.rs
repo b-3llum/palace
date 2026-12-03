@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use tauri::State;
 
-use crate::db::{err, time_to_minutes, validate_date, CmdResult, Db};
+use crate::db::{block_minutes, err, validate_date, CmdResult, Db};
 
 /// Longest range one call may cover.
 const MAX_DAYS: i64 = 400;
@@ -98,7 +98,7 @@ fn load_rows(conn: &Connection, from: &str, to: &str) -> CmdResult<Vec<Row>> {
         .into_iter()
         .filter_map(|(date, s, e, completed, goal_id, category)| {
             let date = NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok()?;
-            let mins = (time_to_minutes(&e) - time_to_minutes(&s)).max(0);
+            let mins = block_minutes(&s, &e);
             Some(Row {
                 date,
                 hours: mins as f64 / 60.0,
@@ -220,9 +220,9 @@ mod tests {
     #[test]
     fn aggregates_weeks_days_and_goals() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(include_str!("../migrations/001_core_tables.sql")).unwrap();
-        conn.execute_batch(include_str!("../migrations/002_links_milestones_sync_cursors.sql")).unwrap();
-        conn.execute_batch(include_str!("../migrations/003_recurring_blocks.sql")).unwrap();
+        for sql in crate::db::all_migrations_sql() {
+            conn.execute_batch(sql).unwrap();
+        }
         conn.execute_batch(
             "INSERT INTO goals (id, title, category, target_weekly_hours) VALUES ('g1', 'Rust', 'Coding', 5);
              INSERT INTO goals (id, title, category, target_weekly_hours, status) VALUES ('g2', 'Old', 'Reading', 2, 'paused');

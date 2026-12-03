@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { JSX, ReactNode } from "react";
 import { api, errorMessage } from "../lib/api";
-import type { ClaudeStatus, Goal, Priority, ProposedBlock, Subtask } from "../lib/types";
+import type { Notify } from "../lib/toast";
+import type { ChatTurn, ClaudeStatus, Goal, Priority, ProposedBlock, Subtask } from "../lib/types";
 import { durationLabel } from "../lib/time";
 import { AiPlan } from "./AiPlan";
 import { ResizeHandle, usePersistentSize } from "./ResizeHandle";
@@ -16,6 +17,10 @@ export interface AiPanelProps {
   initialGoal: Goal | null;
   onChanged: () => void | Promise<void>;
   onError: (message: string) => void;
+  /** Success toasts (e.g. "Written to Daily Notes/…"). */
+  onNotify: Notify;
+  /** Obsidian vault name (or folder path) from Settings. */
+  vaultName: string;
 }
 
 type Tab = "plan" | "decompose" | "schedule" | "review";
@@ -132,6 +137,26 @@ function Markdown({ source }: { source: string }): JSX.Element {
   return <div>{out}</div>;
 }
 
+/** ~tokens of the Plan prompt: green < 50k, amber < 100k, red beyond. */
+function TokenBadge({ tokens }: { tokens: number | null }): JSX.Element | null {
+  if (tokens === null) return null;
+  const color =
+    tokens < 50_000
+      ? "border-emerald-700/60 text-emerald-400"
+      : tokens < 100_000
+        ? "border-amber-600/60 text-amber-400"
+        : "border-red-600/60 text-red-400";
+  const k = tokens < 10_000 ? (tokens / 1000).toFixed(1) : String(Math.round(tokens / 1000));
+  return (
+    <span
+      title={`Approximate size of the next Plan request (goals, notes, 7 days of schedule, recent conversation and your draft), at ~4 characters per token. Trim the conversation (close and reopen the panel) if it grows large.`}
+      className={`rounded border px-1.5 py-px text-[12px] tabular-nums ${color}`}
+    >
+      ~{k}k tokens
+    </span>
+  );
+}
+
 function useElapsed(running: boolean): number {
   const [s, setS] = useState(0);
   useEffect(() => {
@@ -145,7 +170,7 @@ function useElapsed(running: boolean): number {
 }
 
 export function AiPanel(props: AiPanelProps): JSX.Element | null {
-  const { open, onClose, date, goals, initialGoal, onChanged, onError } = props;
+  const { open, onClose, date, goals, initialGoal, onChanged, onError, onNotify, vaultName } = props;
 
   const [tab, setTab] = useState<Tab>("plan");
   const [width, setWidth, resetWidth] = usePersistentSize("ai-panel", 560, 420, maxPanelWidth);
@@ -165,6 +190,12 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
   const [review, setReview] = useState("");
   const [reviewing, setReviewing] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [pushing, setPushing] = useState(false);
+
+  const [planCtx, setPlanCtx] = useState<{ prompt: string; history: ChatTurn[] }>({ prompt: "", history: [] });
+  const [tokens, setTokens] = useState<number | null>(null);
+  const [dataTick, setDataTick] = useState(0);
+  const onPlanContext = useCallback((prompt: string, history: ChatTurn[]) => setPlanCtx({ prompt, history }), []);
 
   const decomposeElapsed = useElapsed(decomposing);
   const scheduleElapsed = useElapsed(scheduling);
@@ -227,6 +258,28 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialGoal?.id]);
 
+  // Token estimate for the Plan prompt; refreshed (debounced) as the draft, conversation or data change.
+  useEffect(() => {
+    if (!open) return;
+    const bump = () => setDataTick((n) => n + 1);
+    window.addEventListener("palace:data-changed", bump);
+    return () => window.removeEventListener("palace:data-changed", bump);
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    const t = window.setTimeout(() => {
+      api
+        .estimateAiContext(planCtx.prompt, date, planCtx.history)
+        .then((e) => alive && setTokens(e.tokens))
+        .catch(() => alive && setTokens(null));
+    }, 400);
+    return () => {
+      alive = false;
+      window.clearTimeout(t);
+    };
+  }, [open, date, planCtx, dataTick]);
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -238,7 +291,7 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
 
   if (!open) return null;
 
-  const busy = decomposing || scheduling || creating || reviewing;
+  const busy = decomposing || scheduling || creating || reviewing || pushing;
   const activeGoals = goals.filter((g) => g.status === "active" && !g.deleted_at);
   const selected = subtasks.filter((s) => s.checked && s.title.trim());
 
@@ -324,6 +377,18 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
     }
   };
 
+  const pushToObsidian = async () => {
+    setPushing(true);
+    try {
+      const path = await api.exportToObsidian(date, review, vaultName);
+      onNotify(`Written to ${path}`, "info");
+    } catch (e) {
+      onNotify(`Obsidian export failed: ${errorMessage(e)}`, "error");
+    } finally {
+      setPushing(false);
+    }
+  };
+
   const pending = proposed.filter((p) => p.state === "pending");
 
   const tabBtn = (t: Tab, label: string) => (
@@ -376,6 +441,7 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
                   {status.model === "default" ? "default model" : status.model}
                 </span>
               )}
+              <TokenBadge tokens={tokens} />
             </span>
           </div>
           <button type="button" onClick={onClose} className="text-fg-muted hover:text-fg" aria-label="Close">
@@ -391,7 +457,7 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
         </div>
 
         {tab === "plan" ? (
-          <AiPlan date={date} goals={goals} onChanged={onChanged} onError={onError} />
+          <AiPlan date={date} goals={goals} onChanged={onChanged} onError={onError} onContextChange={onPlanContext} />
         ) : (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
           {tab === "decompose" && (
@@ -627,6 +693,19 @@ export function AiPanel(props: AiPanelProps): JSX.Element | null {
                 </button>
                 <button type="button" className={btn} disabled={!review} onClick={() => void copy()}>
                   {copied ? "Copied" : "Copy markdown"}
+                </button>
+                <button
+                  type="button"
+                  className={btn}
+                  disabled={!review || busy}
+                  onClick={() => void pushToObsidian()}
+                  title={
+                    vaultName
+                      ? `Write to Daily Notes/${date}.md in the "${vaultName}" vault (appends if the note exists)`
+                      : "Set your Obsidian vault in Settings → General first"
+                  }
+                >
+                  {pushing ? "Pushing…" : "Push to Obsidian"}
                 </button>
               </div>
               {reviewing && <Spinner label="Reviewing…" seconds={reviewElapsed} />}

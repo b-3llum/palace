@@ -26,10 +26,34 @@ pub struct Goal {
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
+    /// Free-form notes (GoalDrawer); also given to the AI planner as context.
+    #[serde(default)]
+    pub notes: String,
+    /// Stats frozen when the goal was last completed or archived.
+    #[serde(default)]
+    pub snapshot: Option<GoalSnapshot>,
+}
+
+/// Computed once when a goal moves to completed/archived; stored as JSON in goals.snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GoalSnapshot {
+    /// Sum of the durations of all its (non-deleted) blocks.
+    pub total_hours: f64,
+    pub completed_blocks: i64,
+    pub total_blocks: i64,
+    /// completed_blocks / total_blocks, 0..1 (0 when there are no blocks).
+    pub completion_rate: f64,
+    pub first_block_date: Option<String>,
+    pub last_block_date: Option<String>,
+    pub milestones_completed: i64,
+    pub milestones_total: i64,
+    /// Status the goal moved to ("completed" or "archived").
+    pub status: String,
+    pub computed_at: String,
 }
 
 pub const GOAL_COLS: &str =
-    "id, title, category, target_weekly_hours, status, created_at, updated_at, deleted_at";
+    "id, title, category, target_weekly_hours, status, created_at, updated_at, deleted_at, notes, snapshot";
 
 impl Goal {
     pub fn from_row(r: &Row) -> rusqlite::Result<Self> {
@@ -42,7 +66,16 @@ impl Goal {
             created_at: r.get(5)?,
             updated_at: r.get(6)?,
             deleted_at: r.get(7)?,
+            notes: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+            snapshot: r
+                .get::<_, Option<String>>(9)?
+                .and_then(|s| serde_json::from_str(&s).ok()),
         })
+    }
+
+    /// goals.snapshot column value.
+    pub fn snapshot_json(&self) -> Option<String> {
+        self.snapshot.as_ref().and_then(|s| serde_json::to_string(s).ok())
     }
 }
 
@@ -53,6 +86,7 @@ pub struct NewGoal {
     pub category: Option<String>,
     pub target_weekly_hours: Option<f64>,
     pub status: Option<String>,
+    pub notes: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -61,6 +95,7 @@ pub struct GoalPatch {
     pub category: Option<String>,
     pub target_weekly_hours: Option<f64>,
     pub status: Option<String>,
+    pub notes: Option<String>,
 }
 
 // ---------------- milestones ----------------
@@ -131,6 +166,9 @@ pub struct ScheduleBlock {
     /// Recurring template this block was generated from (None = one-off block).
     #[serde(default)]
     pub template_id: Option<String>,
+    /// Live tags from block_tags (not a column; filled in by the block queries).
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 pub const BLOCK_COLS: &str = "id, date, start_time, end_time, goal_id, milestone_id, task_name, \
@@ -152,6 +190,35 @@ impl ScheduleBlock {
             updated_at: r.get(10)?,
             deleted_at: r.get(11)?,
             template_id: r.get(12)?,
+            tags: Vec::new(),
+        })
+    }
+}
+
+// ---------------- block tags ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockTag {
+    /// "{block_id}#{tag}": deterministic so devices tagging alike converge.
+    pub id: String,
+    pub block_id: String,
+    pub tag: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+pub const TAG_COLS: &str = "id, block_id, tag, created_at, updated_at, deleted_at";
+
+impl BlockTag {
+    pub fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(BlockTag {
+            id: r.get(0)?,
+            block_id: r.get(1)?,
+            tag: r.get(2)?,
+            created_at: r.get(3)?,
+            updated_at: r.get(4)?,
+            deleted_at: r.get(5)?,
         })
     }
 }

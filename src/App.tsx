@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { announceDataChanged, api, errorMessage, FOCUS_EVENT, WARNING_EVENT } from "./lib/api";
 import type { FocusStatus, Goal } from "./lib/types";
-import { addDays, durationLabel, isoDate, weekStart } from "./lib/time";
+import { addDays, blockMinutes, formatMinutes, isoDate, weekStart } from "./lib/time";
+import type { Notify, ToastAction, ToastKind, ToastOptions } from "./lib/toast";
+import { redo, undo } from "./lib/undo";
 import { usePalaceData } from "./hooks/usePalaceData";
 import { useSyncEngine } from "./hooks/useSyncEngine";
 import { useSettings } from "./hooks/useSettings";
@@ -15,16 +17,18 @@ import { Analytics } from "./components/Analytics";
 import { formatElapsed } from "./lib/time";
 import { usePersistentSize } from "./components/ResizeHandle";
 import { AiPanel } from "./components/AiPanel";
+import { DatePicker } from "./components/DatePicker";
 
 const maxDrawerWidth = () => Math.max(320, Math.round(window.innerWidth * 0.6));
-
-type ToastKind = "error" | "warn";
 
 interface Toast {
   id: number;
   message: string;
   kind: ToastKind;
+  action?: ToastAction;
 }
+
+const TOAST_MS: Record<ToastKind, number> = { error: 6000, warn: 4000, info: 3000 };
 
 function initialMatrixView(): MatrixView {
   try {
@@ -64,6 +68,10 @@ export default function App() {
   const [matrixView, setMatrixViewState] = useState<MatrixView>(initialMatrixView);
   const [focusBlockId, setFocusBlockId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const dateBtnRef = useRef<HTMLButtonElement>(null);
+  /** Matrix shows only blocks with one of these tags (session only). */
+  const [tagFilter, setTagFilter] = useState<string[]>([]);
   const sync = useSyncEngine(settings);
 
   const setMatrixView = useCallback((v: MatrixView) => {
@@ -85,11 +93,39 @@ export default function App() {
   );
   const clearFocusBlock = useCallback(() => setFocusBlockId(null), []);
 
-  const notify = useCallback((message: string, kind: ToastKind = "error") => {
+  const notify = useCallback<Notify>((message, opts) => {
+    const o: ToastOptions = typeof opts === "string" ? { kind: opts } : (opts ?? {});
+    const kind = o.kind ?? "error";
     const id = Date.now() + Math.random();
-    setToasts((t) => [...t.slice(-3), { id, message, kind }]);
-    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "warn" ? 4000 : 6000);
+    setToasts((t) => [...t.slice(-3), { id, message, kind, action: o.action }]);
+    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), o.ms ?? TOAST_MS[kind]);
   }, []);
+  const notifyError = useCallback((message: string) => notify(message, "error"), [notify]);
+
+  // Undo / redo (session only): Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y. Text fields keep their own undo.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || isTypingTarget(e.target)) return;
+      const k = e.key.toLowerCase();
+      const isRedo = (k === "z" && e.shiftKey) || (k === "y" && !e.shiftKey);
+      if (k !== "z" && !isRedo) return;
+      e.preventDefault();
+      (isRedo ? redo() : undo())
+        .then((entry) => {
+          if (entry) notify(`${isRedo ? "Redid" : "Undid"}: ${entry.label}`, "info");
+          else notify(isRedo ? "Nothing to redo" : "Nothing to undo", { kind: "info", ms: 1500 });
+        })
+        .catch((err) => notify(`${isRedo ? "Redo" : "Undo"} failed: ${errorMessage(err)}`));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [notify]);
+
+  const pickDate = useCallback((d: string) => {
+    setDate(d);
+    setPickerOpen(false);
+  }, []);
+  const closePicker = useCallback(() => setPickerOpen(false), []);
 
   // Non-fatal warnings from the API layer (e.g. a block now overlaps another).
   useEffect(() => {
@@ -176,11 +212,7 @@ export default function App() {
   }, [focus.active, settingsOpen, aiOpen, analyticsOpen, enterFocus]);
 
   const completed = data.blocks.filter((b) => b.completed).length;
-  const scheduledMinutes = data.blocks.reduce((sum, b) => {
-    const [sh, sm] = b.start_time.split(":").map(Number);
-    const [eh, em] = b.end_time.split(":").map(Number);
-    return sum + (eh * 60 + em - (sh * 60 + sm));
-  }, 0);
+  const scheduledMinutes = data.blocks.reduce((sum, b) => sum + blockMinutes(b.start_time, b.end_time), 0);
   const isToday = date === isoDate();
 
   return (
@@ -204,35 +236,48 @@ export default function App() {
           <span className="ml-3 text-[1.125rem] font-semibold text-zinc-200">Settings</span>
         ) : (
           <>
-            <div className="ml-3 flex items-center gap-1">
-              <HeaderButton onClick={() => setDate((d) => addDays(d, -1))} title="Previous day">
-                ‹
-              </HeaderButton>
-              <input
-                type="date"
-                value={date}
-                onChange={(e) => e.target.value && setDate(e.target.value)}
-                className="rounded px-1.5 py-0.5 text-[12px] text-zinc-400"
-              />
-              <HeaderButton onClick={() => setDate((d) => addDays(d, 1))} title="Next day">
-                ›
-              </HeaderButton>
+            <div className="relative ml-3 flex items-center gap-1">
+              <button
+                ref={dateBtnRef}
+                type="button"
+                onClick={() => setPickerOpen((o) => !o)}
+                aria-haspopup="dialog"
+                aria-expanded={pickerOpen}
+                title="Choose a date"
+                className={`flex items-center gap-1.5 rounded-lg px-2 py-0.5 text-[1.125rem] font-semibold transition-colors duration-150 hover:bg-zinc-800 ${
+                  pickerOpen ? "bg-zinc-800 text-zinc-100" : "text-zinc-200"
+                }`}
+              >
+                {formatDateHeading(date)}
+                <span className="text-[12px] text-zinc-500" aria-hidden>
+                  ▾
+                </span>
+              </button>
               {!isToday && (
                 <button
                   className="rounded px-1.5 py-0.5 text-[12px] text-cyan-400 transition-all duration-150 ease-out hover:bg-zinc-800"
                   onClick={() => setDate(isoDate())}
                 >
-                  today
+                  Today
                 </button>
               )}
-              <span className="ml-3 text-[1.125rem] font-semibold text-zinc-200">{formatDateHeading(date)}</span>
+              {pickerOpen && (
+                <DatePicker
+                  className="absolute top-full left-0 mt-1.5"
+                  value={date}
+                  goals={data.goals}
+                  anchorRef={dateBtnRef}
+                  onSelect={pickDate}
+                  onClose={closePicker}
+                />
+              )}
             </div>
 
             <div className="ml-4 flex items-center gap-1.5">
               <StatChip>
                 {data.blocks.length} block{data.blocks.length === 1 ? "" : "s"}
               </StatChip>
-              <StatChip>{durationLabel("00:00", minutesToHHMM(scheduledMinutes))} scheduled</StatChip>
+              <StatChip>{formatMinutes(scheduledMinutes)} scheduled</StatChip>
               <StatChip highlight={completed > 0 && completed === data.blocks.length}>
                 {completed}/{data.blocks.length} done
               </StatChip>
@@ -303,7 +348,7 @@ export default function App() {
       {focus.active && <FocusBanner status={focus} shortcut={settings?.focus_shortcut || "Ctrl+Alt+F"} onExit={exitFocus} />}
 
       {settingsOpen ? (
-        <Settings handle={settingsHandle} sync={sync} onClose={() => setView("schedule")} onError={notify} />
+        <Settings handle={settingsHandle} sync={sync} onClose={() => setView("schedule")} onError={notifyError} />
       ) : (
         <>
           {/* Main */}
@@ -315,10 +360,14 @@ export default function App() {
                 <TimeBlockMatrix
                   date={date}
                   blocks={data.blocks}
+                  carryover={data.carryover}
                   links={data.links}
                   goals={data.goals}
                   onChanged={data.reload}
-                  onError={notify}
+                  onError={notifyError}
+                  onNotify={notify}
+                  tagFilter={tagFilter}
+                  onClearTagFilter={() => setTagFilter([])}
                   view={matrixView}
                   onViewChange={setMatrixView}
                   onDateChange={setDate}
@@ -338,7 +387,9 @@ export default function App() {
               milestones={data.milestones}
               unscheduledIds={data.unscheduledIds}
               onChanged={data.reload}
-              onError={notify}
+              onError={notifyError}
+              tagFilter={tagFilter}
+              onTagFilterChange={setTagFilter}
               onDecompose={(g) => {
                 setAnalyticsOpen(false);
                 setAiGoal(g);
@@ -352,19 +403,21 @@ export default function App() {
               goals={data.goals}
               initialGoal={aiGoal}
               onChanged={data.reload}
-              onError={notify}
+              onError={notifyError}
+              onNotify={notify}
+              vaultName={settings?.obsidian_vault ?? ""}
             />
             <Analytics
               open={analyticsOpen}
               onClose={() => setAnalyticsOpen(false)}
               goals={data.goals}
-              onError={notify}
+              onError={notifyError}
             />
           </main>
 
           <Scratchpad
             vaultName={settings?.obsidian_vault ?? ""}
-            onError={notify}
+            onError={notifyError}
             onOpenSettings={() => setView("settings")}
           />
         </>
@@ -375,23 +428,40 @@ export default function App() {
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`pointer-events-auto max-w-md rounded-lg border bg-zinc-900 px-3 py-2 text-[12px] text-zinc-300 shadow-lg ${
-              t.kind === "warn" ? "border-amber-500/40" : "border-red-500/30"
+            role={t.kind === "error" ? "alert" : "status"}
+            className={`pointer-events-auto flex max-w-md items-center gap-3 rounded-lg border bg-zinc-900 px-3 py-2 text-[12px] text-zinc-300 shadow-lg ${
+              t.kind === "warn" ? "border-amber-500/40" : t.kind === "info" ? "border-zinc-700" : "border-red-500/30"
             }`}
             onClick={() => setToasts((all) => all.filter((x) => x.id !== t.id))}
           >
-            {t.kind === "warn" ? <span className="text-amber-400">⚠ </span> : <span className="text-red-400">✕ </span>}
-            {t.message}
+            <span className="min-w-0">
+              {t.kind === "warn" ? (
+                <span className="text-amber-400">⚠ </span>
+              ) : t.kind === "info" ? (
+                <span className="text-cyan-400">• </span>
+              ) : (
+                <span className="text-red-400">✕ </span>
+              )}
+              {t.message}
+            </span>
+            {t.action && (
+              <button
+                type="button"
+                className="shrink-0 rounded-lg border border-zinc-700 px-2 py-0.5 text-[12px] font-semibold text-cyan-300 transition-colors duration-150 hover:bg-zinc-700"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setToasts((all) => all.filter((x) => x.id !== t.id));
+                  void t.action?.run();
+                }}
+              >
+                {t.action.label}
+              </button>
+            )}
           </div>
         ))}
       </div>
     </div>
   );
-}
-
-function minutesToHHMM(total: number): string {
-  const m = Math.max(0, Math.min(23 * 60 + 59, total));
-  return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 }
 
 function HeaderButton(props: { onClick: () => void; title: string; active?: boolean; children: React.ReactNode }) {

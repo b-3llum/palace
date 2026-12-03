@@ -166,6 +166,7 @@ mod tests {
             updated_at: String::new(),
             deleted_at: None,
             template_id: None,
+            tags: Vec::new(),
         }
     }
 

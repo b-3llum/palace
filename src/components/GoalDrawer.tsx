@@ -3,7 +3,8 @@ import type { JSX } from "react";
 import { api, errorMessage } from "../lib/api";
 import { setMilestoneDrag } from "../lib/dnd";
 import { categoryColor } from "../lib/colors";
-import type { Goal, GoalStatus, Milestone } from "../lib/types";
+import { shortDateLabel } from "../lib/time";
+import type { Goal, GoalSnapshot, GoalStatus, Milestone } from "../lib/types";
 import { ResizeHandle } from "./ResizeHandle";
 
 export interface GoalDrawerProps {
@@ -19,6 +20,9 @@ export interface GoalDrawerProps {
   onChanged: () => void | Promise<void>;
   onError: (message: string) => void;
   onDecompose: (goal: Goal) => void;
+  /** Tags the schedule is filtered to (empty = no filter). */
+  tagFilter: string[];
+  onTagFilterChange: (tags: string[]) => void;
 }
 
 type Filter = "active" | "completed" | "all";
@@ -36,7 +40,21 @@ const btnCls =
   "rounded px-2 py-1 text-[13px] text-zinc-400 hover:text-zinc-200 transition-all duration-150 ease-out disabled:opacity-40";
 
 export function GoalDrawer(props: GoalDrawerProps): JSX.Element {
-  const { open, onClose, goals, milestones, unscheduledIds, onChanged, onError, onDecompose, width, onResize, onResetWidth } = props;
+  const {
+    open,
+    onClose,
+    goals,
+    milestones,
+    unscheduledIds,
+    onChanged,
+    onError,
+    onDecompose,
+    width,
+    onResize,
+    onResetWidth,
+    tagFilter,
+    onTagFilterChange,
+  } = props;
   const [filter, setFilter] = useState<Filter>("active");
   const [expanded, setExpanded] = useState<string | null>(null);
 
@@ -141,6 +159,7 @@ export function GoalDrawer(props: GoalDrawerProps): JSX.Element {
       )}
       <header className="flex items-center gap-2 px-3 py-2 border-b border-zinc-800">
         <h2 className="text-[1.125rem] font-semibold text-zinc-200 flex-1">Goals</h2>
+        <TagFilter selected={tagFilter} onChange={onTagFilterChange} onError={onError} />
         <div className="flex rounded overflow-hidden bg-zinc-800/50">
           {(["active", "completed", "all"] as Filter[]).map((f) => (
             <button
@@ -356,6 +375,11 @@ function GoalRow({ goal, milestones, unscheduledIds, expanded, onToggle, run, on
           {done}/{milestones.length}
         </span>
       </div>
+      {(goal.status === "completed" || goal.status === "archived") && goal.snapshot && (
+        <div className="truncate pr-3 pb-1 pl-[27px] text-[12px] text-zinc-500" title={snapshotTitle(goal.snapshot)}>
+          {snapshotLine(goal.snapshot)}
+        </div>
+      )}
 
       {expanded && (
         <div className="pl-[19px] pr-3 pb-3 pt-1 flex flex-col gap-2">
@@ -432,6 +456,8 @@ function GoalRow({ goal, milestones, unscheduledIds, expanded, onToggle, run, on
             onKeyDown={(e) => e.key === "Enter" && void addMilestone()}
           />
 
+          <GoalNotes goal={goal} run={run} />
+
           <div className="border-t border-zinc-800 pt-2 flex flex-col gap-1.5">
             <div className="flex gap-1.5">
               <input
@@ -497,6 +523,216 @@ function GoalRow({ goal, milestones, unscheduledIds, expanded, onToggle, run, on
               </button>
             </div>
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatHours(h: number): string {
+  return h >= 10 ? `${Math.round(h)}h` : `${Math.round(h * 10) / 10}h`;
+}
+
+/** "42h logged · 87% completed · Sep 12 – Nov 28" */
+function snapshotLine(s: GoalSnapshot): string {
+  const parts = [`${formatHours(s.total_hours)} logged`];
+  if (s.total_blocks > 0) parts.push(`${Math.round(s.completion_rate * 100)}% completed`);
+  if (s.first_block_date && s.last_block_date) {
+    parts.push(
+      s.first_block_date === s.last_block_date
+        ? shortDateLabel(s.first_block_date)
+        : `${shortDateLabel(s.first_block_date)} – ${shortDateLabel(s.last_block_date)}`,
+    );
+  }
+  return parts.join(" · ");
+}
+
+function snapshotTitle(s: GoalSnapshot): string {
+  return [
+    `${s.completed_blocks}/${s.total_blocks} blocks completed`,
+    `${s.milestones_completed}/${s.milestones_total} milestones completed`,
+    `snapshot taken when ${s.status} (${new Date(s.computed_at).toLocaleDateString()})`,
+  ].join("\n");
+}
+
+const NOTES_SAVE_MS = 600;
+
+/** Collapsible per-goal notes. Saves after a pause in typing and on blur. */
+function GoalNotes({ goal, run }: { goal: Goal; run: (fn: () => Promise<unknown>) => Promise<boolean> }) {
+  const [open, setOpen] = useState(() => goal.notes.trim().length > 0);
+  const [text, setText] = useState(goal.notes);
+  const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
+  const dirty = useRef(false);
+  const timer = useRef<number | null>(null);
+  const textRef = useRef(text);
+  textRef.current = text;
+
+  // Pick up remote/undo changes unless the user has unsaved edits.
+  useEffect(() => {
+    if (!dirty.current) setText(goal.notes);
+  }, [goal.notes]);
+
+  const flush = async () => {
+    if (timer.current) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+    if (!dirty.current) return;
+    dirty.current = false;
+    const value = textRef.current;
+    if (value === goal.notes) return;
+    setState("saving");
+    const ok = await run(() => api.updateGoal(goal.id, { notes: value }));
+    setState(ok ? "saved" : "idle");
+    if (!ok) dirty.current = true;
+  };
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
+
+  // Save pending edits if the row collapses or the drawer unmounts.
+  useEffect(
+    () => () => {
+      void flushRef.current();
+    },
+    [],
+  );
+
+  return (
+    <div className="border-t border-zinc-800 pt-2">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex w-full items-center gap-1.5 text-left text-[12px] text-zinc-400 transition-colors duration-150 hover:text-zinc-200"
+      >
+        <span className={`inline-block transition-transform duration-150 ${open ? "rotate-90" : ""}`}>›</span>
+        Notes
+        {!open && goal.notes.trim() && <span className="min-w-0 flex-1 truncate text-zinc-600">{goal.notes.trim().split("\n")[0]}</span>}
+        {open && state !== "idle" && (
+          <span className="ml-auto text-[11px] text-zinc-600">{state === "saving" ? "saving…" : "saved"}</span>
+        )}
+      </button>
+      {open && (
+        <textarea
+          className={`${inputCls} mt-1.5 h-28 w-full resize-y leading-relaxed`}
+          placeholder="Context, links, decisions… (the AI planner reads these)"
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            dirty.current = true;
+            setState("idle");
+            if (timer.current) window.clearTimeout(timer.current);
+            timer.current = window.setTimeout(() => void flushRef.current(), NOTES_SAVE_MS);
+          }}
+          onBlur={() => void flush()}
+          aria-label={`Notes for ${goal.title}`}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Header dropdown: pick tags to filter the schedule by. */
+function TagFilter({
+  selected,
+  onChange,
+  onError,
+}: {
+  selected: string[];
+  onChange: (tags: string[]) => void;
+  onError: (m: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [tags, setTags] = useState<string[]>([]);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    api
+      .listTags()
+      .then(setTags)
+      .catch((e) => onError(errorMessage(e)));
+    const onDown = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [open, onError]);
+
+  // Tags selected earlier stay listed even if no block uses them any more.
+  const all = Array.from(new Set([...selected, ...tags]));
+  const toggle = (t: string) => onChange(selected.includes(t) ? selected.filter((x) => x !== t) : [...selected, t]);
+
+  return (
+    <div ref={ref} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title="Filter the schedule by tag"
+        className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-0.5 text-xs transition-colors duration-150 ${
+          selected.length
+            ? "border-cyan-700 bg-cyan-950/50 text-cyan-300 hover:bg-cyan-950"
+            : "border-zinc-700 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
+        }`}
+      >
+        #
+        {selected.length > 0 ? (
+          <span className="rounded-full bg-cyan-800 px-1.5 text-[11px] leading-4 text-cyan-100">{selected.length}</span>
+        ) : (
+          "Tags"
+        )}
+      </button>
+      {open && (
+        <div className="absolute top-full right-0 z-50 mt-1 w-56 rounded-lg border border-zinc-700 bg-zinc-800 p-1 shadow-2xl shadow-black/50">
+          <div className="flex items-center justify-between px-2 pt-1 pb-1.5 text-[12px] text-zinc-500">
+            <span>Show blocks tagged</span>
+            {selected.length > 0 && (
+              <button type="button" onClick={() => onChange([])} className="text-cyan-400 hover:text-cyan-300">
+                Clear
+              </button>
+            )}
+          </div>
+          {all.length === 0 ? (
+            <p className="px-2 pb-2 text-[12px] text-zinc-500">No tags yet. Add some in a block's editor.</p>
+          ) : (
+            <ul role="listbox" aria-multiselectable className="max-h-64 overflow-y-auto">
+              {all.map((t) => {
+                const on = selected.includes(t);
+                return (
+                  <li key={t}>
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={on}
+                      onClick={() => toggle(t)}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[13px] text-zinc-300 transition-colors duration-150 hover:bg-zinc-700"
+                    >
+                      <span
+                        className={`flex h-3.5 w-3.5 items-center justify-center rounded-sm border text-[9px] ${
+                          on ? "border-cyan-500 bg-cyan-500 text-zinc-950" : "border-zinc-600 text-transparent"
+                        }`}
+                      >
+                        ✓
+                      </span>
+                      #{t}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </div>
       )}
     </div>

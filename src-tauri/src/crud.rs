@@ -8,7 +8,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use tauri::State;
 
 use crate::db::{
-    err, log_change, new_id, now_iso, validate_date, validate_time, CmdResult, Db, Op,
+    block_minutes, err, log_change, new_id, now_iso, time_to_minutes, validate_date, validate_time,
+    CmdResult, Db, Op, DAY_MINUTES,
 };
 use crate::models::*;
 
@@ -78,6 +79,50 @@ pub(crate) fn validate_goal(g: &Goal) -> CmdResult<()> {
     Ok(())
 }
 
+pub(crate) fn insert_goal(tx: &Connection, g: &Goal) -> CmdResult<()> {
+    tx.execute(
+        "INSERT INTO goals (id, title, category, target_weekly_hours, status, created_at, updated_at,
+           deleted_at, notes, snapshot)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            g.id, g.title, g.category, g.target_weekly_hours, g.status, g.created_at, g.updated_at,
+            g.deleted_at, g.notes, g.snapshot_json()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Stats for a goal as of now: every live block linked to it, and its milestones.
+pub(crate) fn compute_goal_snapshot(conn: &Connection, goal_id: &str, status: &str) -> CmdResult<GoalSnapshot> {
+    let mut stmt = conn.prepare(
+        "SELECT date, start_time, end_time, completed FROM schedule_blocks
+         WHERE goal_id = ?1 AND deleted_at IS NULL ORDER BY date",
+    )?;
+    let blocks: Vec<(String, String, String, bool)> = stmt
+        .query_map(params![goal_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)))?
+        .collect::<Result<_, _>>()?;
+    let minutes: i64 = blocks.iter().map(|b| block_minutes(&b.1, &b.2)).sum();
+    let completed = blocks.iter().filter(|b| b.3).count() as i64;
+    let total = blocks.len() as i64;
+    let (milestones_completed, milestones_total): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(completed), 0), COUNT(*) FROM milestones WHERE goal_id = ?1 AND deleted_at IS NULL",
+        params![goal_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(GoalSnapshot {
+        total_hours: (minutes as f64 / 60.0 * 100.0).round() / 100.0,
+        completed_blocks: completed,
+        total_blocks: total,
+        completion_rate: if total > 0 { completed as f64 / total as f64 } else { 0.0 },
+        first_block_date: blocks.first().map(|b| b.0.clone()),
+        last_block_date: blocks.last().map(|b| b.0.clone()),
+        milestones_completed,
+        milestones_total,
+        status: status.to_string(),
+        computed_at: now_iso(),
+    })
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn create_goal(db: State<'_, Db>, goal: NewGoal) -> CmdResult<Goal> {
     let now = now_iso();
@@ -94,15 +139,13 @@ pub async fn create_goal(db: State<'_, Db>, goal: NewGoal) -> CmdResult<Goal> {
         created_at: now.clone(),
         updated_at: now,
         deleted_at: None,
+        notes: goal.notes.unwrap_or_default(),
+        snapshot: None,
     };
     validate_goal(&g)?;
     let mut conn = db.lock();
     let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT INTO goals (id, title, category, target_weekly_hours, status, created_at, updated_at, deleted_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
-        params![g.id, g.title, g.category, g.target_weekly_hours, g.status, g.created_at, g.updated_at],
-    )?;
+    insert_goal(&tx, &g)?;
     log_change(&tx, &db.client_id, "goals", &g.id, Op::Insert, &g)?;
     tx.commit()?;
     Ok(g)
@@ -122,14 +165,26 @@ pub async fn update_goal(db: State<'_, Db>, id: String, patch: GoalPatch) -> Cmd
     if let Some(v) = patch.target_weekly_hours {
         g.target_weekly_hours = v;
     }
+    let old_status = g.status.clone();
     if let Some(v) = patch.status {
         g.status = v;
     }
+    if let Some(v) = patch.notes {
+        g.notes = v;
+    }
     g.updated_at = now_iso();
     validate_goal(&g)?;
+    // Freeze the goal's stats the moment it is completed or archived.
+    if g.status != old_status && (g.status == "completed" || g.status == "archived") {
+        g.snapshot = Some(compute_goal_snapshot(&tx, &g.id, &g.status)?);
+    }
     tx.execute(
-        "UPDATE goals SET title=?2, category=?3, target_weekly_hours=?4, status=?5, updated_at=?6 WHERE id=?1",
-        params![g.id, g.title, g.category, g.target_weekly_hours, g.status, g.updated_at],
+        "UPDATE goals SET title=?2, category=?3, target_weekly_hours=?4, status=?5, updated_at=?6,
+           notes=?7, snapshot=?8 WHERE id=?1",
+        params![
+            g.id, g.title, g.category, g.target_weekly_hours, g.status, g.updated_at, g.notes,
+            g.snapshot_json()
+        ],
     )?;
     log_change(&tx, &db.client_id, "goals", &g.id, Op::Update, &g)?;
     tx.commit()?;
@@ -350,11 +405,8 @@ pub(crate) fn validate_block(conn: &Connection, b: &ScheduleBlock) -> CmdResult<
     validate_date(&b.date)?;
     validate_time(&b.start_time)?;
     validate_time(&b.end_time)?;
-    if b.start_time >= b.end_time {
-        return err(format!(
-            "start_time ({}) must be before end_time ({})",
-            b.start_time, b.end_time
-        ));
+    if b.start_time == b.end_time {
+        return err(format!("start_time and end_time are both {}", b.start_time));
     }
     non_empty("task_name", &b.task_name)?;
     if let Some(gid) = &b.goal_id {
@@ -369,18 +421,39 @@ pub(crate) fn validate_block(conn: &Connection, b: &ScheduleBlock) -> CmdResult<
     Ok(())
 }
 
-/// Task names of other live blocks on the same date whose time range overlaps `b`.
+/// [start, end) of a block in minutes from midnight of `base` (overnight blocks run past 1440).
+fn span_from(base: chrono::NaiveDate, date: &str, start: &str, end: &str) -> Option<(i64, i64)> {
+    let d = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+    let s = (d - base).num_days() * DAY_MINUTES + time_to_minutes(start);
+    Some((s, s + block_minutes(start, end)))
+}
+
+/// Task names of other live blocks whose time range overlaps `b`, including
+/// overnight blocks from the previous day and, when `b` runs past midnight,
+/// blocks early on the next day.
 pub(crate) fn overlapping_tasks(conn: &Connection, b: &ScheduleBlock) -> CmdResult<Vec<String>> {
+    let Ok(base) = chrono::NaiveDate::parse_from_str(&b.date, "%Y-%m-%d") else {
+        return Ok(vec![]);
+    };
+    let Some((s0, e0)) = span_from(base, &b.date, &b.start_time, &b.end_time) else {
+        return Ok(vec![]);
+    };
+    let fmt = |d: Option<chrono::NaiveDate>| d.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
     let mut stmt = conn.prepare(
-        "SELECT task_name FROM schedule_blocks
-         WHERE date = ?1 AND id != ?2 AND deleted_at IS NULL
-           AND start_time < ?4 AND end_time > ?3
-         ORDER BY start_time",
+        "SELECT date, start_time, end_time, task_name FROM schedule_blocks
+         WHERE date >= ?1 AND date <= ?2 AND id != ?3 AND deleted_at IS NULL
+         ORDER BY date, start_time",
     )?;
-    let names = stmt
-        .query_map(params![b.date, b.id, b.start_time, b.end_time], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(names)
+    let rows: Vec<(String, String, String, String)> = stmt
+        .query_map(params![fmt(base.pred_opt()), fmt(base.succ_opt()), b.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(d, s, e, _)| span_from(base, d, s, e).is_some_and(|(s1, e1)| s1 < e0 && e1 > s0))
+        .map(|r| r.3)
+        .collect())
 }
 
 fn overlap_warning(names: Vec<String>) -> Option<String> {
@@ -429,6 +502,7 @@ pub async fn create_block(db: State<'_, Db>, block: NewBlock) -> CmdResult<Block
         updated_at: now,
         deleted_at: None,
         template_id: block.template_id.filter(|s| !s.is_empty()),
+        tags: Vec::new(),
     };
     validate_block(&tx, &b)?;
     let warning = overlap_warning(overlapping_tasks(&tx, &b)?);
@@ -494,6 +568,7 @@ pub async fn update_block(
     )?;
     log_change(&tx, &db.client_id, "schedule_blocks", &b.id, Op::Update, &b)?;
     tx.commit()?;
+    b.tags = tags_for_block(&conn, &b.id)?;
     Ok(BlockMutation { block: b, warning })
 }
 
@@ -527,6 +602,18 @@ pub async fn delete_block(db: State<'_, Db>, id: String) -> CmdResult<()> {
         )?;
         log_change(&tx, &db.client_id, "block_links", &l.id, Op::Delete, &l)?;
     }
+    let tags = query_all(
+        &tx,
+        &format!("SELECT {TAG_COLS} FROM block_tags WHERE block_id=?1 AND deleted_at IS NULL"),
+        params![id],
+        BlockTag::from_row,
+    )?;
+    for mut t in tags {
+        t.deleted_at = Some(now.clone());
+        t.updated_at = now.clone();
+        tx.execute("UPDATE block_tags SET deleted_at=?2, updated_at=?2 WHERE id=?1", params![t.id, now])?;
+        log_change(&tx, &db.client_id, "block_tags", &t.id, Op::Delete, &t)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -541,7 +628,7 @@ pub async fn list_blocks(
     let conn = db.lock();
     let from = from.unwrap_or_else(|| "0000-01-01".into());
     let to = to.unwrap_or_else(|| "9999-12-31".into());
-    query_all(
+    let mut blocks = query_all(
         &conn,
         &format!(
             "SELECT {BLOCK_COLS} FROM schedule_blocks
@@ -550,13 +637,17 @@ pub async fn list_blocks(
         ),
         params![from, to],
         ScheduleBlock::from_row,
-    )
+    )?;
+    attach_tags(&conn, &mut blocks)?;
+    Ok(blocks)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_block(db: State<'_, Db>, id: String) -> CmdResult<ScheduleBlock> {
     let conn = db.lock();
-    fetch(&conn, "schedule_blocks", BLOCK_COLS, &id, ScheduleBlock::from_row)
+    let mut b = fetch(&conn, "schedule_blocks", BLOCK_COLS, &id, ScheduleBlock::from_row)?;
+    b.tags = tags_for_block(&conn, &id)?;
+    Ok(b)
 }
 
 pub fn blocks_for_date(conn: &Connection, date: &str) -> CmdResult<Vec<ScheduleBlock>> {
@@ -574,7 +665,9 @@ pub fn blocks_for_date(conn: &Connection, date: &str) -> CmdResult<Vec<ScheduleB
 pub async fn get_blocks_for_date(db: State<'_, Db>, date: String) -> CmdResult<Vec<ScheduleBlock>> {
     validate_date(&date)?;
     let conn = db.lock();
-    blocks_for_date(&conn, &date)
+    let mut blocks = blocks_for_date(&conn, &date)?;
+    attach_tags(&conn, &mut blocks)?;
+    Ok(blocks)
 }
 
 // =====================================================================
@@ -709,6 +802,269 @@ pub async fn get_links_for_date(db: State<'_, Db>, date: String) -> CmdResult<Ve
 }
 
 // =====================================================================
+// Block tags
+// =====================================================================
+
+const MAX_TAGS_PER_BLOCK: usize = 12;
+const MAX_TAG_LEN: usize = 32;
+
+/// Lowercase, no leading '#', inner whitespace collapsed to '-'. None if empty.
+pub(crate) fn normalize_tag(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_start_matches('#').trim().to_lowercase();
+    let t = t.split_whitespace().collect::<Vec<_>>().join("-");
+    if t.is_empty() {
+        return None;
+    }
+    Some(t.chars().take(MAX_TAG_LEN).collect())
+}
+
+pub(crate) fn tag_id(block_id: &str, tag: &str) -> String {
+    format!("{block_id}#{tag}")
+}
+
+pub(crate) fn tags_for_block(conn: &Connection, block_id: &str) -> CmdResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT tag FROM block_tags WHERE block_id = ?1 AND deleted_at IS NULL ORDER BY tag",
+    )?;
+    let tags = stmt
+        .query_map(params![block_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tags)
+}
+
+/// Fills `tags` on every block (one cached statement, one query per block).
+pub(crate) fn attach_tags(conn: &Connection, blocks: &mut [ScheduleBlock]) -> CmdResult<()> {
+    for b in blocks.iter_mut() {
+        b.tags = tags_for_block(conn, &b.id)?;
+    }
+    Ok(())
+}
+
+/// Makes the block's live tags exactly `tags` (normalized), logging each row change.
+/// Removed tags are soft-deleted; re-adding one revives its row.
+pub(crate) fn write_tags(tx: &Transaction<'_>, client_id: &str, block_id: &str, tags: &[String]) -> CmdResult<Vec<String>> {
+    let mut wanted: Vec<String> = tags.iter().filter_map(|t| normalize_tag(t)).collect();
+    wanted.sort();
+    wanted.dedup();
+    if wanted.len() > MAX_TAGS_PER_BLOCK {
+        return err(format!("a block can have at most {MAX_TAGS_PER_BLOCK} tags"));
+    }
+    let existing = query_all(
+        tx,
+        &format!("SELECT {TAG_COLS} FROM block_tags WHERE block_id = ?1"),
+        params![block_id],
+        BlockTag::from_row,
+    )?;
+    let now = now_iso();
+    for mut row in existing.iter().cloned() {
+        let keep = wanted.contains(&row.tag);
+        if keep && row.deleted_at.is_some() {
+            row.deleted_at = None;
+            row.updated_at = now.clone();
+            tx.execute("UPDATE block_tags SET deleted_at=NULL, updated_at=?2 WHERE id=?1", params![row.id, now])?;
+            log_change(tx, client_id, "block_tags", &row.id, Op::Update, &row)?;
+        } else if !keep && row.deleted_at.is_none() {
+            row.deleted_at = Some(now.clone());
+            row.updated_at = now.clone();
+            tx.execute("UPDATE block_tags SET deleted_at=?2, updated_at=?2 WHERE id=?1", params![row.id, now])?;
+            log_change(tx, client_id, "block_tags", &row.id, Op::Delete, &row)?;
+        }
+    }
+    for tag in &wanted {
+        if existing.iter().any(|r| &r.tag == tag) {
+            continue;
+        }
+        let row = BlockTag {
+            id: tag_id(block_id, tag),
+            block_id: block_id.to_string(),
+            tag: tag.clone(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            deleted_at: None,
+        };
+        tx.execute(
+            "INSERT INTO block_tags (id, block_id, tag, created_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![row.id, row.block_id, row.tag, row.created_at, row.updated_at],
+        )?;
+        log_change(tx, client_id, "block_tags", &row.id, Op::Insert, &row)?;
+    }
+    Ok(wanted)
+}
+
+/// Replaces all tags of a block. Returns the stored (normalized, sorted) tags.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_block_tags(db: State<'_, Db>, block_id: String, tags: Vec<String>) -> CmdResult<Vec<String>> {
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    fetch_live(&tx, "schedule_blocks", BLOCK_COLS, &block_id, ScheduleBlock::from_row)?;
+    let out = write_tags(&tx, &db.client_id, &block_id, &tags)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Distinct tags on live blocks, most used first.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_tags(db: State<'_, Db>) -> CmdResult<Vec<String>> {
+    let conn = db.lock();
+    let mut stmt = conn.prepare(
+        "SELECT t.tag FROM block_tags t
+         JOIN schedule_blocks b ON b.id = t.block_id AND b.deleted_at IS NULL
+         WHERE t.deleted_at IS NULL
+         GROUP BY t.tag ORDER BY COUNT(*) DESC, t.tag",
+    )?;
+    let tags = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(tags)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_blocks_by_tag(db: State<'_, Db>, tag: String) -> CmdResult<Vec<ScheduleBlock>> {
+    let Some(tag) = normalize_tag(&tag) else {
+        return Ok(vec![]);
+    };
+    let conn = db.lock();
+    let cols = BLOCK_COLS.split(", ").map(|c| format!("b.{c}")).collect::<Vec<_>>().join(", ");
+    let mut blocks = query_all(
+        &conn,
+        &format!(
+            "SELECT {cols} FROM schedule_blocks b
+             JOIN block_tags t ON t.block_id = b.id AND t.deleted_at IS NULL AND t.tag = ?1
+             WHERE b.deleted_at IS NULL ORDER BY b.date, b.start_time"
+        ),
+        params![tag],
+        ScheduleBlock::from_row,
+    )?;
+    attach_tags(&conn, &mut blocks)?;
+    Ok(blocks)
+}
+
+// =====================================================================
+// Duplicate / restore
+// =====================================================================
+
+/// Copies a block to `date` (same times, goal, milestone, tags and links) as a
+/// fresh, uncompleted, one-off block.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn duplicate_block(db: State<'_, Db>, id: String, date: String) -> CmdResult<BlockMutation> {
+    validate_date(&date)?;
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    let src = fetch_live(&tx, "schedule_blocks", BLOCK_COLS, &id, ScheduleBlock::from_row)?;
+    let now = now_iso();
+    let mut b = ScheduleBlock {
+        id: new_id(),
+        date,
+        completed: false,
+        reflection_notes: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        deleted_at: None,
+        template_id: None,
+        tags: Vec::new(),
+        ..src.clone()
+    };
+    validate_block(&tx, &b)?;
+    let warning = overlap_warning(overlapping_tasks(&tx, &b)?);
+    insert_block(&tx, &b)?;
+    log_change(&tx, &db.client_id, "schedule_blocks", &b.id, Op::Insert, &b)?;
+    let src_tags = tags_for_block(&tx, &src.id)?;
+    b.tags = write_tags(&tx, &db.client_id, &b.id, &src_tags)?;
+    let links = query_all(
+        &tx,
+        &format!("SELECT {LINK_COLS} FROM block_links WHERE block_id=?1 AND deleted_at IS NULL ORDER BY created_at"),
+        params![src.id],
+        BlockLink::from_row,
+    )?;
+    for l in links {
+        let copy = BlockLink {
+            id: new_id(),
+            block_id: b.id.clone(),
+            created_at: Some(now.clone()),
+            updated_at: now.clone(),
+            deleted_at: None,
+            ..l
+        };
+        tx.execute(
+            "INSERT INTO block_links (id, block_id, label, action_type, target_uri, created_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+            params![copy.id, copy.block_id, copy.label, copy.action_type, copy.target_uri, copy.created_at, copy.updated_at],
+        )?;
+        log_change(&tx, &db.client_id, "block_links", &copy.id, Op::Insert, &copy)?;
+    }
+    tx.commit()?;
+    Ok(BlockMutation { block: b, warning })
+}
+
+/// Clears `deleted_at` on rows of `table` matching `where_sql` (params ?1, ?2) and logs them.
+fn restore_where<T: serde::Serialize>(
+    tx: &Transaction<'_>,
+    client_id: &str,
+    table: &str,
+    cols: &str,
+    where_sql: &str,
+    a: &str,
+    b: &str,
+    now: &str,
+    map: fn(&Row) -> rusqlite::Result<T>,
+    id_of: fn(&T) -> String,
+) -> CmdResult<usize> {
+    let rows = query_all(tx, &format!("SELECT {cols} FROM {table} WHERE {where_sql}"), params![a, b], map)?;
+    for row in &rows {
+        let id = id_of(row);
+        tx.execute(
+            &format!("UPDATE {table} SET deleted_at=NULL, updated_at=?2 WHERE id=?1"),
+            params![id, now],
+        )?;
+        let fresh = fetch(tx, table, cols, &id, map)?;
+        log_change(tx, client_id, table, &id, Op::Update, &fresh)?;
+    }
+    Ok(rows.len())
+}
+
+/// Undoes a soft delete (used by undo/redo). Children deleted in the same
+/// operation come back too: a goal's milestones, a block's links and tags.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn restore_row(db: State<'_, Db>, entity: String, id: String) -> CmdResult<()> {
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    let now = now_iso();
+    let cid = db.client_id.as_str();
+    let deleted_at: Option<String> = match entity.as_str() {
+        "goals" | "milestones" | "schedule_blocks" | "block_links" => tx
+            .query_row(&format!("SELECT deleted_at FROM {entity} WHERE id=?1"), params![id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| crate::db::AppError(format!("{entity} row '{id}' not found")))?,
+        other => return err(format!("cannot restore '{other}'")),
+    };
+    let Some(when) = deleted_at else {
+        return Ok(()); // already live
+    };
+    match entity.as_str() {
+        "goals" => {
+            restore_where(&tx, cid, "goals", GOAL_COLS, "id=?1 AND ?2 IS NOT NULL", &id, &when, &now, Goal::from_row, |g| g.id.clone())?;
+            restore_where(&tx, cid, "milestones", MILESTONE_COLS, "goal_id=?1 AND deleted_at=?2", &id, &when, &now, Milestone::from_row, |m| m.id.clone())?;
+        }
+        "milestones" => {
+            let m = fetch(&tx, "milestones", MILESTONE_COLS, &id, Milestone::from_row)?;
+            fetch_live(&tx, "goals", GOAL_COLS, &m.goal_id, Goal::from_row)?;
+            restore_where(&tx, cid, "milestones", MILESTONE_COLS, "id=?1 AND ?2 IS NOT NULL", &id, &when, &now, Milestone::from_row, |m| m.id.clone())?;
+        }
+        "schedule_blocks" => {
+            restore_where(&tx, cid, "schedule_blocks", BLOCK_COLS, "id=?1 AND ?2 IS NOT NULL", &id, &when, &now, ScheduleBlock::from_row, |b| b.id.clone())?;
+            restore_where(&tx, cid, "block_links", LINK_COLS, "block_id=?1 AND deleted_at=?2", &id, &when, &now, BlockLink::from_row, |l| l.id.clone())?;
+            restore_where(&tx, cid, "block_tags", TAG_COLS, "block_id=?1 AND deleted_at=?2", &id, &when, &now, BlockTag::from_row, |t| t.id.clone())?;
+        }
+        _ => {
+            let l = fetch(&tx, "block_links", LINK_COLS, &id, BlockLink::from_row)?;
+            fetch_live(&tx, "schedule_blocks", BLOCK_COLS, &l.block_id, ScheduleBlock::from_row)?;
+            restore_where(&tx, cid, "block_links", LINK_COLS, "id=?1 AND ?2 IS NOT NULL", &id, &when, &now, BlockLink::from_row, |l| l.id.clone())?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// =====================================================================
 // Recurring block templates
 // =====================================================================
 
@@ -739,11 +1095,8 @@ pub(crate) fn validate_template(conn: &Connection, t: &mut BlockTemplate) -> Cmd
     non_empty("task_name", &t.task_name)?;
     validate_time(&t.start_time)?;
     validate_time(&t.end_time)?;
-    if t.start_time >= t.end_time {
-        return err(format!(
-            "start_time ({}) must be before end_time ({})",
-            t.start_time, t.end_time
-        ));
+    if t.start_time == t.end_time {
+        return err(format!("start_time and end_time are both {}", t.start_time));
     }
     if !RECURRENCES.contains(&t.recurrence.as_str()) {
         return err(format!("invalid recurrence '{}'", t.recurrence));
@@ -952,6 +1305,7 @@ pub(crate) fn generate_instances(
                         updated_at: now,
                         deleted_at: None,
                         template_id: Some(t.id.clone()),
+                        tags: Vec::new(),
                     };
                     insert_block(tx, &b)?;
                     log_change(tx, client_id, "schedule_blocks", &b.id, Op::Insert, &b)?;
@@ -1017,9 +1371,10 @@ mod tests {
 
     pub(crate) fn test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(include_str!("../migrations/001_core_tables.sql")).unwrap();
-        conn.execute_batch(include_str!("../migrations/002_links_milestones_sync_cursors.sql")).unwrap();
-        conn.execute_batch(include_str!("../migrations/003_recurring_blocks.sql")).unwrap();
+        for sql in crate::db::all_migrations_sql() {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         conn
     }
 
@@ -1112,6 +1467,7 @@ mod tests {
             updated_at: "x".into(),
             deleted_at: None,
             template_id: None,
+            tags: Vec::new(),
         };
         insert_block(&conn, &mk("a", "09:00", "10:00")).unwrap();
         insert_block(&conn, &mk("b", "10:00", "11:00")).unwrap();
@@ -1124,5 +1480,104 @@ mod tests {
             overlap_warning(vec!["a".into(), "b".into(), "c".into(), "d".into()]).unwrap(),
             "Overlaps with: a, b, c +1 more"
         );
+    }
+
+    fn blk(id: &str, date: &str, s: &str, e: &str) -> ScheduleBlock {
+        ScheduleBlock {
+            id: id.into(),
+            date: date.into(),
+            start_time: s.into(),
+            end_time: e.into(),
+            goal_id: None,
+            milestone_id: None,
+            task_name: id.into(),
+            completed: false,
+            reflection_notes: None,
+            created_at: "2026-12-01T00:00:00.000Z".into(),
+            updated_at: "2026-12-01T00:00:00.000Z".into(),
+            deleted_at: None,
+            template_id: None,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn overnight_blocks_validate_and_overlap_across_midnight() {
+        let conn = test_db();
+        // 23:00–02:00 is allowed now; equal times are not.
+        validate_block(&conn, &blk("n", "2026-12-02", "23:00", "02:00")).unwrap();
+        assert!(validate_block(&conn, &blk("z", "2026-12-02", "09:00", "09:00")).is_err());
+        insert_block(&conn, &blk("late", "2026-12-02", "23:00", "02:00")).unwrap();
+        insert_block(&conn, &blk("early", "2026-12-03", "08:00", "09:00")).unwrap();
+        // The next morning's continuation (00:00–02:00) overlaps a 01:00 block…
+        assert_eq!(overlapping_tasks(&conn, &blk("x", "2026-12-03", "01:00", "01:30")).unwrap(), vec!["late"]);
+        // …but not one at 02:00 or later.
+        assert!(overlapping_tasks(&conn, &blk("x", "2026-12-03", "02:00", "03:00")).unwrap().is_empty());
+        // A new overnight block reaches into the next day's blocks.
+        assert_eq!(overlapping_tasks(&conn, &blk("y", "2026-12-02", "22:00", "08:30")).unwrap(), vec!["late", "early"]);
+        assert_eq!(crate::db::block_minutes("23:00", "02:00"), 180);
+        assert_eq!(crate::db::block_minutes("22:00", "00:00"), 120);
+    }
+
+    #[test]
+    fn tags_normalize_soft_delete_and_revive() {
+        let mut conn = test_db();
+        insert_block(&conn, &blk("b1", "2026-12-02", "09:00", "10:00")).unwrap();
+        let tx = conn.transaction().unwrap();
+        let t = write_tags(&tx, "c", "b1", &["  Deep Work ".into(), "#rust".into(), "rust".into(), "".into()]).unwrap();
+        assert_eq!(t, vec!["deep-work", "rust"]);
+        assert_eq!(write_tags(&tx, "c", "b1", &["rust".into()]).unwrap(), vec!["rust"]);
+        assert_eq!(tags_for_block(&tx, "b1").unwrap(), vec!["rust"]);
+        // Re-adding revives the soft-deleted row (same deterministic id) instead of inserting.
+        write_tags(&tx, "c", "b1", &["rust".into(), "deep work".into()]).unwrap();
+        let rows: i64 = tx.query_row("SELECT COUNT(*) FROM block_tags", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(tags_for_block(&tx, "b1").unwrap(), vec!["deep-work", "rust"]);
+        let too_many: Vec<String> = (0..13).map(|i| format!("t{i}")).collect();
+        assert!(write_tags(&tx, "c", "b1", &too_many).is_err());
+    }
+
+    #[test]
+    fn goal_snapshot_counts_hours_blocks_and_milestones() {
+        let conn = test_db();
+        conn.execute_batch(
+            "INSERT INTO goals (id, title) VALUES ('g', 'Rust');
+             INSERT INTO milestones (id, goal_id, title, completed) VALUES ('m1','g','a',1), ('m2','g','b',0);",
+        )
+        .unwrap();
+        let mut a = blk("a", "2026-09-12", "09:00", "11:00");
+        a.goal_id = Some("g".into());
+        a.completed = true;
+        let mut b = blk("b", "2026-11-28", "23:00", "01:00");
+        b.goal_id = Some("g".into());
+        insert_block(&conn, &a).unwrap();
+        insert_block(&conn, &b).unwrap();
+        let s = compute_goal_snapshot(&conn, "g", "completed").unwrap();
+        assert_eq!(s.total_hours, 4.0);
+        assert_eq!((s.completed_blocks, s.total_blocks), (1, 2));
+        assert_eq!(s.completion_rate, 0.5);
+        assert_eq!(s.first_block_date.as_deref(), Some("2026-09-12"));
+        assert_eq!(s.last_block_date.as_deref(), Some("2026-11-28"));
+        assert_eq!((s.milestones_completed, s.milestones_total), (1, 2));
+    }
+
+    #[test]
+    fn restore_brings_back_children_deleted_together() {
+        let mut conn = test_db();
+        insert_block(&conn, &blk("b1", "2026-12-02", "09:00", "10:00")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO block_links (id, block_id, label, action_type, target_uri, deleted_at, updated_at)
+               VALUES ('l1','b1','x','uri','https://x','T1','T1'), ('l0','b1','old','uri','https://y','T0','T0');
+             UPDATE schedule_blocks SET deleted_at='T1' WHERE id='b1';",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        restore_where(&tx, "c", "schedule_blocks", BLOCK_COLS, "id=?1 AND ?2 IS NOT NULL", "b1", "T1", "now", ScheduleBlock::from_row, |b| b.id.clone()).unwrap();
+        let n = restore_where(&tx, "c", "block_links", LINK_COLS, "block_id=?1 AND deleted_at=?2", "b1", "T1", "now", BlockLink::from_row, |l| l.id.clone()).unwrap();
+        assert_eq!(n, 1, "only the link deleted with the block comes back");
+        let live: i64 = tx.query_row("SELECT COUNT(*) FROM block_links WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(live, 1);
+        let logged: i64 = tx.query_row("SELECT COUNT(*) FROM changes_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(logged, 2);
     }
 }

@@ -1,10 +1,12 @@
-import { forwardRef, useState } from "react";
+import { forwardRef, useEffect, useRef, useState } from "react";
 import type { CSSProperties, JSX } from "react";
 import { announceDataChanged, api, errorMessage } from "../lib/api";
 import { guessActionType } from "../lib/actions";
-import { WEEKDAY_SHORT, addDays, toMinutes, weekStart, weekdayIndex } from "../lib/time";
+import { WEEKDAY_SHORT, addDays, durationLabel, isOvernight, weekStart, weekdayIndex } from "../lib/time";
 import type { BlockLink, Goal, LinkActionType, Recurrence, ScheduleBlock } from "../lib/types";
+import { DatePicker } from "./DatePicker";
 import { LINK_ICONS } from "./LinkChips";
+import { TagInput } from "./TagInput";
 
 export interface BlockEditorProps {
   block: ScheduleBlock;
@@ -14,6 +16,10 @@ export interface BlockEditorProps {
   onClose: () => void;
   onChanged: () => void | Promise<void>;
   onError: (message: string) => void;
+  /** Open with the "Make recurring" form expanded (context menu). */
+  initialRecurringOpen?: boolean;
+  /** "Duplicate to…": copy this block onto the chosen date. */
+  onDuplicate?: (date: string) => void;
 }
 
 const FIELD =
@@ -31,9 +37,19 @@ const RECURRENCES: { value: Recurrence; label: string }[] = [
 ];
 
 /** "Make recurring": turns the block into a template and fills the rest of its week. */
-function RecurringForm({ block, onDone, onError }: { block: ScheduleBlock; onDone: () => Promise<void>; onError: (m: string) => void }) {
+function RecurringForm({
+  block,
+  initialOpen,
+  onDone,
+  onError,
+}: {
+  block: ScheduleBlock;
+  initialOpen?: boolean;
+  onDone: () => Promise<void>;
+  onError: (m: string) => void;
+}) {
   const ownDay = weekdayIndex(block.date);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!initialOpen);
   const [recurrence, setRecurrence] = useState<Recurrence>("weekdays");
   const [days, setDays] = useState<Set<number>>(() => new Set([ownDay]));
   const [busy, setBusy] = useState(false);
@@ -224,7 +240,7 @@ function LinkForm({ initial, submitLabel, onSubmit, onCancel }: LinkFormProps): 
 }
 
 export const BlockEditor = forwardRef<HTMLDivElement, BlockEditorProps>(function BlockEditor(
-  { block, links, goals, style, onClose, onChanged, onError },
+  { block, links, goals, style, onClose, onChanged, onError, initialRecurringOpen, onDuplicate },
   ref,
 ) {
   const [name, setName] = useState(block.task_name);
@@ -237,10 +253,33 @@ export const BlockEditor = forwardRef<HTMLDivElement, BlockEditorProps>(function
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editingLink, setEditingLink] = useState<string | null>(null);
+  const [tags, setTags] = useState<string[]>(block.tags);
+  const [tagSuggestions, setTagSuggestions] = useState<string[]>([]);
+  const [picking, setPicking] = useState(false);
+  const dupBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => setTags(block.tags), [block.tags]);
+  useEffect(() => {
+    api.listTags().then(setTagSuggestions).catch(() => undefined);
+  }, []);
+
+  const changeTags = async (next: string[]) => {
+    const before = tags;
+    setTags(next);
+    try {
+      setTags(await api.setBlockTags(block.id, next));
+      await onChanged();
+    } catch (e) {
+      setTags(before);
+      onError(errorMessage(e));
+    }
+  };
+
+  const overnight = !!start && !!end && isOvernight(start, end);
 
   const save = async () => {
-    if (!start || !end || toMinutes(start) >= toMinutes(end)) {
-      setError("Start must be before end.");
+    if (!start || !end || start === end) {
+      setError("Start and end must differ.");
       return;
     }
     if (!name.trim()) {
@@ -293,6 +332,7 @@ export const BlockEditor = forwardRef<HTMLDivElement, BlockEditorProps>(function
     <div
       ref={ref}
       style={style}
+      data-block-editor
       className="z-30 flex w-80 flex-col gap-2 rounded border border-line-strong bg-surface-1 p-3 text-xs text-fg shadow-2xl"
       onClick={(e) => e.stopPropagation()}
     >
@@ -306,6 +346,7 @@ export const BlockEditor = forwardRef<HTMLDivElement, BlockEditorProps>(function
         }}
         placeholder="Task name"
       />
+      <TagInput tags={tags} suggestions={tagSuggestions} onChange={(t) => void changeTags(t)} />
       <label className="flex items-center gap-2 text-fg-muted">
         <span className="w-10 shrink-0">Goal</span>
         <select className={FIELD} value={goalId} onChange={(e) => setGoalId(e.target.value)}>
@@ -323,6 +364,11 @@ export const BlockEditor = forwardRef<HTMLDivElement, BlockEditorProps>(function
         <span>→</span>
         <input type="time" step={900} className={FIELD} value={end} onChange={(e) => setEnd(e.target.value)} />
       </div>
+      {overnight && start !== end && (
+        <div className="pl-12 text-fg-dim">
+          Ends the next day · {durationLabel(start, end)}
+        </div>
+      )}
       <label className="flex items-center gap-2 text-fg-muted">
         <input type="checkbox" checked={completed} onChange={(e) => setCompleted(e.target.checked)} />
         Completed
@@ -384,11 +430,34 @@ export const BlockEditor = forwardRef<HTMLDivElement, BlockEditorProps>(function
 
       <RecurringForm
         block={block}
+        initialOpen={initialRecurringOpen}
         onError={onError}
         onDone={async () => {
           await onChanged();
         }}
       />
+
+      {onDuplicate && (
+        <div className="relative border-t border-line pt-2">
+          <button ref={dupBtnRef} type="button" className={BTN} aria-expanded={picking} onClick={() => setPicking((p) => !p)}>
+            ⧉ Duplicate to…
+          </button>
+          {picking && (
+            <DatePicker
+              className="mt-2"
+              value={block.date}
+              goals={goals}
+              anchorRef={dupBtnRef}
+              title="Copy this block (time, goal, tags, links) to:"
+              onSelect={(d) => {
+                setPicking(false);
+                onDuplicate(d);
+              }}
+              onClose={() => setPicking(false)}
+            />
+          )}
+        </div>
+      )}
 
       {error && <div className="text-danger">{error}</div>}
       <div className="flex items-center justify-between border-t border-line pt-2">

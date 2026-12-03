@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { JSX } from "react";
 import { api } from "../lib/api";
 import type { ScheduleBlock } from "../lib/types";
-import { formatElapsed, isoDate, nowMinutes, toMinutes } from "../lib/time";
+import { formatElapsed, isOvernight, isoDate, nowMinutes, toMinutes } from "../lib/time";
 
 export interface FocusModeProps {
   startedAt: string | null;
@@ -63,7 +63,10 @@ export function FocusMode({ startedAt }: FocusModeProps): JSX.Element {
   const live = blocks
     .filter((b) => !b.deleted_at)
     .sort((a, b) => toMinutes(a.start_time) - toMinutes(b.start_time));
-  const active = live.find((b) => toMinutes(b.start_time) <= nowMin && nowMin < toMinutes(b.end_time));
+  // An overnight block (23:00–02:00) is active from its start until midnight on its own day.
+  const active = live.find(
+    (b) => toMinutes(b.start_time) <= nowMin && (isOvernight(b.start_time, b.end_time) || nowMin < toMinutes(b.end_time)),
+  );
   const next = live.find((b) => toMinutes(b.start_time) > nowMin);
 
   const parsed = startedAt ? Date.parse(startedAt) : NaN;

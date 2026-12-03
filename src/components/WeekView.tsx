@@ -3,7 +3,20 @@ import type { JSX } from "react";
 import { api, errorMessage } from "../lib/api";
 import { categoryColor, withAlpha } from "../lib/colors";
 import { PX_PER_MIN, SLOT_COUNT, SLOT_PX, TOTAL_PX, clamp, layoutColumns, slotStart, yOf } from "../lib/grid";
-import { DAY_END_MIN, DAY_START_MIN, WEEKDAY_SHORT, isoDate, nowMinutes, toHHMM, toMinutes, weekDates } from "../lib/time";
+import {
+  DAY_END_MIN,
+  DAY_MIN,
+  DAY_START_MIN,
+  DEFAULT_SCROLL_MIN,
+  WEEKDAY_SHORT,
+  addDays,
+  isOvernight,
+  isoDate,
+  nowMinutes,
+  toHHMM,
+  toMinutes,
+  weekDates,
+} from "../lib/time";
 import type { Goal, ScheduleBlock } from "../lib/types";
 
 export interface WeekViewProps {
@@ -13,10 +26,22 @@ export interface WeekViewProps {
   /** Switch to the day view for `date`, optionally scrolling to a block. */
   onOpenDay: (date: string, blockId?: string) => void;
   onError: (message: string) => void;
+  /** Only blocks with at least one of these tags (empty = all). */
+  tagFilter: string[];
+}
+
+/** A block as drawn in one day column (overnight blocks get two). */
+interface Seg {
+  key: string;
+  block: ScheduleBlock;
+  s: number;
+  e: number;
+  /** Continuation of the previous day's overnight block. */
+  carry: boolean;
 }
 
 /** Seven compressed day columns (Mon–Sun) on the same time grid as the day view. */
-export function WeekView({ date, goals, onOpenDay, onError }: WeekViewProps): JSX.Element {
+export function WeekView({ date, goals, onOpenDay, onError, tagFilter }: WeekViewProps): JSX.Element {
   const scrollRef = useRef<HTMLDivElement>(null);
   const days = useMemo(() => weekDates(date), [date]);
   const from = days[0];
@@ -32,7 +57,8 @@ export function WeekView({ date, goals, onOpenDay, onError }: WeekViewProps): JS
   const reload = useCallback(async () => {
     const gen = ++generation.current;
     try {
-      const b = await api.listBlocks(from, to);
+      // From the day before Monday, for overnight blocks that run into it.
+      const b = await api.listBlocks(addDays(from, -1), to);
       if (gen === generation.current) {
         setBlocks(b);
         setLoaded(true);
@@ -62,23 +88,31 @@ export function WeekView({ date, goals, onOpenDay, onError }: WeekViewProps): JS
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const target = showsToday ? nowMinutes() : DAY_START_MIN + 60;
+    const target = showsToday ? nowMinutes() : DEFAULT_SCROLL_MIN;
     el.scrollTop = Math.max(0, yOf(clamp(target, DAY_START_MIN, DAY_END_MIN)) - el.clientHeight / 3);
   }, [from, showsToday]);
 
   const goalsById = useMemo(() => new Map(goals.map((g) => [g.id, g])), [goals]);
 
   const byDay = useMemo(() => {
-    const m = new Map<string, ScheduleBlock[]>(days.map((d) => [d, []]));
-    for (const b of blocks) m.get(b.date)?.push(b);
+    const m = new Map<string, Seg[]>(days.map((d) => [d, []]));
+    for (const b of blocks) {
+      if (tagFilter.length && !b.tags.some((t) => tagFilter.includes(t))) continue;
+      const s = toMinutes(b.start_time);
+      const e = toMinutes(b.end_time);
+      if (isOvernight(b.start_time, b.end_time)) {
+        m.get(b.date)?.push({ key: b.id, block: b, s, e: DAY_MIN, carry: false });
+        if (e > 0) m.get(addDays(b.date, 1))?.push({ key: `carry:${b.id}`, block: b, s: 0, e, carry: true });
+      } else {
+        m.get(b.date)?.push({ key: b.id, block: b, s, e, carry: false });
+      }
+    }
     return m;
-  }, [blocks, days]);
+  }, [blocks, days, tagFilter]);
 
   const placementsByDay = useMemo(() => {
     const m = new Map<string, ReturnType<typeof layoutColumns>>();
-    for (const [d, bs] of byDay) {
-      m.set(d, layoutColumns(bs.map((b) => ({ id: b.id, s: toMinutes(b.start_time), e: toMinutes(b.end_time) }))));
-    }
+    for (const [d, segs] of byDay) m.set(d, layoutColumns(segs.map((g) => ({ id: g.key, s: g.s, e: g.e }))));
     return m;
   }, [byDay]);
 
@@ -90,7 +124,7 @@ export function WeekView({ date, goals, onOpenDay, onError }: WeekViewProps): JS
         {days.map((d, i) => {
           const isToday = d === today;
           const selected = d === date;
-          const count = byDay.get(d)?.length ?? 0;
+          const count = byDay.get(d)?.filter((g) => !g.carry).length ?? 0;
           return (
             <button
               key={d}
@@ -153,21 +187,21 @@ export function WeekView({ date, goals, onOpenDay, onError }: WeekViewProps): JS
                 </div>
               )}
 
-              {(byDay.get(d) ?? []).map((b) => {
-                const s = toMinutes(b.start_time);
-                const e = toMinutes(b.end_time);
-                const pl = placements?.get(b.id) ?? { col: 0, cols: 1 };
+              {(byDay.get(d) ?? []).map(({ key, block: b, s, e, carry }) => {
+                const pl = placements?.get(key) ?? { col: 0, cols: 1 };
                 const color = categoryColor(b.goal_id ? goalsById.get(b.goal_id)?.category : null);
                 const h = Math.max(6, (e - s) * PX_PER_MIN - 1);
                 return (
                   <button
-                    key={b.id}
+                    key={key}
                     type="button"
                     onClick={() => onOpenDay(b.date, b.id)}
-                    title={`${b.task_name}\n${b.start_time}–${b.end_time}${b.template_id ? " · recurring" : ""}`}
+                    title={`${carry ? "Continued from the day before: " : ""}${b.task_name}\n${b.start_time}–${b.end_time}${
+                      b.template_id ? " · recurring" : ""
+                    }`}
                     className={`absolute z-[5] flex min-w-0 items-start gap-1 overflow-hidden rounded-sm border-l-[3px] px-1 text-left text-[12px] leading-4 transition-colors duration-150 hover:brightness-125 ${
                       b.completed ? "opacity-60" : ""
-                    }`}
+                    } ${carry ? "border-dashed" : ""}`}
                     style={{
                       top: yOf(s),
                       height: h,
@@ -179,6 +213,7 @@ export function WeekView({ date, goals, onOpenDay, onError }: WeekViewProps): JS
                   >
                     {h >= 14 && (
                       <>
+                        {carry && <span className="shrink-0 text-zinc-500">↳</span>}
                         <span
                           className={`min-w-0 flex-1 truncate ${b.completed ? "text-zinc-500 line-through" : "text-zinc-300"}`}
                         >

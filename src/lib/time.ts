@@ -1,7 +1,11 @@
 // Time helpers shared by the matrix, focus view and AI panel.
 
-export const DAY_START_MIN = 6 * 60; // 06:00
-export const DAY_END_MIN = 23 * 60; // 23:00
+// The grid spans the whole day so overnight blocks (23:00–02:00) are visible on both days.
+export const DAY_START_MIN = 0; // 00:00
+export const DAY_END_MIN = 24 * 60; // 24:00
+export const DAY_MIN = 24 * 60;
+/** Scrolled to when opening a day that is not today. */
+export const DEFAULT_SCROLL_MIN = 7 * 60;
 export const SLOT_MIN = 30;
 export const SNAP_MIN = 15;
 
@@ -13,6 +17,30 @@ export function toMinutes(hhmm: string): number {
 export function toHHMM(minutes: number): string {
   const m = Math.max(0, Math.min(23 * 60 + 59, Math.round(minutes)));
   return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+
+/** Like toHHMM, but 24:00 (end of day) becomes "00:00", i.e. an end at midnight. */
+export function toEndHHMM(minutes: number): string {
+  return minutes >= DAY_MIN ? "00:00" : toHHMM(minutes);
+}
+
+/** end <= start means the block ends the next day. */
+export function isOvernight(start: string, end: string): boolean {
+  return toMinutes(end) <= toMinutes(start);
+}
+
+/** Block length in minutes; overnight blocks wrap (23:00–02:00 = 180). */
+export function blockMinutes(start: string, end: string): number {
+  const s = toMinutes(start);
+  const e = toMinutes(end);
+  return e > s ? e - s : DAY_MIN - s + e;
+}
+
+/** 95 → "1h35m", 60 → "1h", 20 → "20m". */
+export function formatMinutes(mins: number): string {
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return h ? (m ? `${h}h${m}m` : `${h}h`) : `${m}m`;
 }
 
 export function snap(minutes: number, step = SNAP_MIN): number {
@@ -72,8 +100,24 @@ export function formatElapsed(totalSeconds: number): string {
 }
 
 export function durationLabel(start: string, end: string): string {
-  const mins = toMinutes(end) - toMinutes(start);
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return h ? (m ? `${h}h${m}m` : `${h}h`) : `${m}m`;
+  return formatMinutes(blockMinutes(start, end));
+}
+
+/** "Sep 12" (or "Sep 12, 2025" outside the current year). */
+export function shortDateLabel(date: string): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const opts: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+  if (y !== new Date().getFullYear()) opts.year = "numeric";
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, opts);
+}
+
+/** First day of the month containing `date` (YYYY-MM-01). */
+export function monthStart(date: string): string {
+  return `${date.slice(0, 7)}-01`;
+}
+
+/** `date`'s month shifted by `delta` months, as YYYY-MM-01. */
+export function addMonths(date: string, delta: number): string {
+  const [y, m] = date.split("-").map(Number);
+  return isoDate(new Date(y, m - 1 + delta, 1));
 }

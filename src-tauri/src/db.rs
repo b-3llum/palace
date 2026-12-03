@@ -11,7 +11,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/001_core_tables.sql")),
     (2, include_str!("../migrations/002_links_milestones_sync_cursors.sql")),
     (3, include_str!("../migrations/003_recurring_blocks.sql")),
+    (4, include_str!("../migrations/004_tags_notes_overnight.sql")),
 ];
+
+/// Every migration, in order (tests build in-memory databases from this).
+#[cfg(test)]
+pub fn all_migrations_sql() -> impl Iterator<Item = &'static str> {
+    MIGRATIONS.iter().map(|(_, sql)| *sql)
+}
 
 /// Error type returned by every command. Serializes to a plain string for the frontend.
 #[derive(Debug)]
@@ -64,17 +71,36 @@ impl Db {
 
 fn run_migrations(conn: &mut Connection) -> CmdResult<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    for (version, sql) in MIGRATIONS {
-        if *version > current {
-            let tx = conn.transaction()?;
-            tx.execute_batch(sql)
-                .map_err(|e| AppError(format!("migration {version} failed: {e}")))?;
-            tx.pragma_update(None, "user_version", version)?;
-            tx.commit()?;
-            log::info!("applied migration {version}");
-        }
+    if !MIGRATIONS.iter().any(|(v, _)| *v > current) {
+        return Ok(());
     }
-    Ok(())
+    // Table rebuilds (004) drop a table other tables reference; SQLite's documented
+    // procedure is to suspend FK enforcement (outside any transaction) meanwhile.
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let result = (|| -> CmdResult<()> {
+        for (version, sql) in MIGRATIONS {
+            if *version > current {
+                let tx = conn.transaction()?;
+                tx.execute_batch(sql)
+                    .map_err(|e| AppError(format!("migration {version} failed: {e}")))?;
+                tx.pragma_update(None, "user_version", version)?;
+                tx.commit()?;
+                log::info!("applied migration {version}");
+            }
+        }
+        Ok(())
+    })();
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    // Sync applies batches with FKs off, so dangling references can predate this run;
+    // report them rather than refusing to open the database.
+    let dangling: i64 = conn
+        .prepare("PRAGMA foreign_key_check")?
+        .query_map([], |_| Ok(()))?
+        .count() as i64;
+    if dangling > 0 {
+        log::warn!("{dangling} rows reference missing parents (foreign_key_check)");
+    }
+    result
 }
 
 fn ensure_client_id(conn: &Connection) -> CmdResult<String> {
@@ -165,7 +191,76 @@ pub fn time_to_minutes(t: &str) -> i64 {
     h * 60 + m
 }
 
+pub const DAY_MINUTES: i64 = 24 * 60;
+
+/// Length of a block in minutes. `end <= start` means it ends the next day
+/// (23:00–02:00 = 180); equal times are rejected by validation.
+pub fn block_minutes(start: &str, end: &str) -> i64 {
+    let (s, e) = (time_to_minutes(start), time_to_minutes(end));
+    if e > s {
+        e - s
+    } else {
+        DAY_MINUTES - s + e
+    }
+}
+
 pub fn minutes_to_time(m: i64) -> String {
     let m = m.clamp(0, 23 * 60 + 59);
     format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database created by v0.3.0 (migrations 1–3, with data and links) upgrades
+    /// to 004 without losing rows, and the rebuilt table accepts overnight blocks.
+    #[test]
+    fn upgrade_from_v3_keeps_data_and_allows_overnight() {
+        let path = std::env::temp_dir().join(format!("palace-mig-{}.db", new_id()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for (v, sql) in MIGRATIONS.iter().filter(|(v, _)| *v <= 3) {
+                conn.execute_batch(sql).unwrap();
+                conn.pragma_update(None, "user_version", v).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO goals (id, title) VALUES ('g', 'Rust');
+                 INSERT INTO block_templates (id, task_name, start_time, end_time, recurrence) VALUES ('t','S','09:00','09:15','daily');
+                 INSERT INTO schedule_blocks (id, date, start_time, end_time, goal_id, task_name, template_id)
+                   VALUES ('b', '2026-12-02', '09:00', '10:00', 'g', 'Read', 't');
+                 INSERT INTO block_links (id, block_id, label, action_type, target_uri) VALUES ('l','b','x','uri','https://x');",
+            )
+            .unwrap();
+            assert!(conn
+                .execute("INSERT INTO schedule_blocks (id, date, start_time, end_time, task_name) VALUES ('o','2026-12-02','23:00','01:00','late')", [])
+                .is_err(), "v3 rejects overnight");
+        }
+        let db = Db::open(&path).unwrap();
+        let conn = db.lock();
+        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 4);
+        let (goal, tpl): (String, String) = conn
+            .query_row("SELECT goal_id, template_id FROM schedule_blocks WHERE id='b'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((goal.as_str(), tpl.as_str()), ("g", "t"));
+        conn.execute("INSERT INTO schedule_blocks (id, date, start_time, end_time, task_name) VALUES ('o','2026-12-02','23:00','01:00','late')", [])
+            .unwrap();
+        assert!(conn
+            .execute("INSERT INTO schedule_blocks (id, date, start_time, end_time, task_name) VALUES ('e','2026-12-02','09:00','09:00','x')", [])
+            .is_err());
+        // FKs are back on and still point at the rebuilt table.
+        assert!(conn
+            .execute("INSERT INTO block_links (id, block_id, label, action_type, target_uri) VALUES ('l2','nope','x','uri','u')", [])
+            .is_err());
+        conn.execute("INSERT INTO block_tags (id, block_id, tag) VALUES ('b#x','b','x')", []).unwrap();
+        let notes: String = conn.query_row("SELECT notes FROM goals WHERE id='g'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes, "");
+        drop(conn);
+        drop(db);
+        for ext in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{}{ext}", path.display())).ok();
+        }
+    }
 }

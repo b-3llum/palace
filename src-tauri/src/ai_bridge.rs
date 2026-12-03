@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::crud::blocks_for_date;
-use crate::db::{err, minutes_to_time, time_to_minutes, validate_date, AppError, CmdResult, Db};
+use crate::db::{block_minutes, err, minutes_to_time, time_to_minutes, validate_date, AppError, CmdResult, Db, DAY_MINUTES};
 use crate::settings::SettingsStore;
 
 const DAY_START: i64 = 9 * 60;
@@ -346,7 +346,11 @@ pub async fn synthesize_schedule(
         let conn = db.lock();
         blocks_for_date(&conn, &date)?
             .iter()
-            .map(|b| (time_to_minutes(&b.start_time), time_to_minutes(&b.end_time)))
+            .map(|b| {
+                // An overnight block occupies the rest of this day.
+                let s = time_to_minutes(&b.start_time);
+                (s, (s + block_minutes(&b.start_time, &b.end_time)).min(DAY_MINUTES))
+            })
             .collect()
     };
     let slots = open_slots(busy);
@@ -474,7 +478,7 @@ pub async fn generate_daily_review(
 
     let total_minutes: i64 = blocks
         .iter()
-        .map(|b| time_to_minutes(&b.end_time) - time_to_minutes(&b.start_time))
+        .map(|b| block_minutes(&b.start_time, &b.end_time))
         .sum();
     let completed = blocks.iter().filter(|b| b.completed).count();
     let rate = if blocks.is_empty() {
