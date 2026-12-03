@@ -58,13 +58,22 @@ export interface TimeBlockMatrixProps {
   onClearTagFilter: () => void;
 }
 
-const POPOVER_W = 320;
+/** The editor opens this far right of / below the point that opened it (so it never covers it)… */
+const POP_OFFSET = 10;
+/** …and keeps at least this far inside the window. */
+const POP_MARGIN = 8;
 /** Hold this long (or move a few px) on a card body to start moving it. */
 const LONG_PRESS_MS = 200;
 const DRAG_SLOP_PX = 4;
 /** How long the delete toast offers "Undo". */
 const DELETE_UNDO_MS = 3000;
 const NEW_BLOCK_MIN = 30;
+
+/** Viewport point (clientX / clientY) the block editor is anchored to. */
+interface Anchor {
+  x: number;
+  y: number;
+}
 
 interface Preview {
   id: string;
@@ -200,6 +209,12 @@ function DayGrid({
 
   const [now, setNow] = useState(() => nowMinutes());
   const [editingId, setEditingId] = useState<string | null>(null);
+  /** Where the editor was opened from; null = anchor to the block card (keyboard). */
+  const [anchor, setAnchor] = useState<Anchor | null>(null);
+  const [popPos, setPopPos] = useState<{ left: number; top: number } | null>(null);
+  /** Resolved anchor point and flip direction of the open editor. */
+  const popPoint = useRef<Anchor | null>(null);
+  const popUp = useRef(false);
   const [recurringFor, setRecurringFor] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
@@ -208,7 +223,6 @@ function DayGrid({
   const [preview, setPreview] = useState<Preview | null>(null);
   const [ghost, setGhost] = useState<Preview | null>(null);
   const [flashId, setFlashId] = useState<string | null>(null);
-  const [gridW, setGridW] = useState(600);
 
   const isToday = date === isoDate();
 
@@ -244,16 +258,6 @@ function DayGrid({
     return () => window.clearTimeout(t);
   }, [flashId]);
 
-  // grid width for popover placement
-  useLayoutEffect(() => {
-    const el = gridRef.current;
-    if (!el) return;
-    setGridW(el.clientWidth);
-    const ro = new ResizeObserver(() => setGridW(el.clientWidth));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
   // close editor on Escape / outside pointerdown
   useEffect(() => {
     if (!editingId) return;
@@ -276,10 +280,6 @@ function DayGrid({
     };
   }, [editingId]);
 
-  useEffect(() => {
-    popRef.current?.scrollIntoView({ block: "nearest" });
-  }, [editingId]);
-
   // reset transient state (and the keyboard selection) when switching days
   useEffect(() => {
     setEditingId(null);
@@ -300,6 +300,12 @@ function DayGrid({
     setEditingId(null);
     setRecurringFor(null);
     if (refocus) scrollRef.current?.focus({ preventScroll: true });
+  }
+
+  /** Opens the editor for `id` at `at` (a click point), or by its card when opened from the keyboard. */
+  function openEditor(id: string, at: Anchor | null) {
+    setAnchor(at);
+    setEditingId(id);
   }
 
   const linksByBlock = useMemo(() => {
@@ -354,7 +360,7 @@ function DayGrid({
     }
   };
 
-  const createAt = async (s: number) => {
+  const createAt = async (s: number, at: Anchor | null = null) => {
     try {
       const b = await api.createBlock({
         date,
@@ -363,20 +369,21 @@ function DayGrid({
         task_name: "New block",
       });
       await onChanged();
+      if (!at) scrollToBlock(b);
       setSelectedId(b.id);
-      setEditingId(b.id);
+      openEditor(b.id, at);
     } catch (err) {
       onError(errorMessage(err));
     }
   };
 
-  const createAtSlot = async (i: number) => {
+  const createAtSlot = async (i: number, at: Anchor) => {
     if (Date.now() - closedAt.current < 400) return; // click only dismissed an open editor
     if (editingId) {
       closeEditor(false);
       return;
     }
-    await createAt(slotStart(i));
+    await createAt(slotStart(i), at);
   };
 
   /** First free NEW_BLOCK_MIN gap from now (today) or 09:00, wrapping to the start of the day. */
@@ -627,7 +634,7 @@ function DayGrid({
       case "Enter":
         if (!sel) return;
         e.preventDefault();
-        setEditingId(sel.id);
+        openEditor(sel.id, null);
         return;
       case " ":
         e.preventDefault();
@@ -661,19 +668,60 @@ function DayGrid({
 
   const editing = editingId ? blocks.find((b) => b.id === editingId) ?? null : null;
 
-  const popoverStyle = (b: ScheduleBlock) => {
-    const p = placements.get(b.id) ?? { col: 0, cols: 1 };
-    const seg = segs.find((g) => g.key === b.id);
-    const s = seg?.s ?? toMinutes(b.start_time);
-    const colW = gridW / p.cols;
-    const left = p.col * colW;
-    const right = left + colW;
-    let x: number;
-    if (right + 8 + POPOVER_W <= gridW) x = right + 8;
-    else if (left - 8 - POPOVER_W >= 0) x = left - 8 - POPOVER_W;
-    else x = Math.max(0, gridW - POPOVER_W);
-    return { position: "absolute" as const, left: x, top: clamp(yOf(s), 0, Math.max(0, TOTAL_PX - 560)) };
+  /** Keyboard-opened editors anchor to the card's title, as if it had been clicked there. */
+  const cardAnchor = (id: string): Anchor => {
+    const card = scrollRef.current?.querySelector<HTMLElement>(`[data-block-id="${CSS.escape(id)}"]`);
+    const box = (card ?? scrollRef.current)?.getBoundingClientRect();
+    if (!box) return { x: window.innerWidth / 2, y: window.innerHeight / 3 };
+    return { x: box.left + 24, y: clamp(box.top + 20, POP_MARGIN, window.innerHeight - POP_MARGIN) };
   };
+
+  /**
+   * Places the editor beside its anchor point like a context menu: below-right of it, flipped
+   * left / upward when it would cross the window edge, then clamped inside the window.
+   * `reflip` re-decides the vertical direction (on open); later size changes keep it, so the
+   * editor does not jump from below the click to above it while it is being used.
+   */
+  const placeEditor = (reflip: boolean) => {
+    const el = popRef.current;
+    const pt = popPoint.current;
+    if (!el || !pt) return;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (reflip) popUp.current = pt.y + POP_OFFSET + h > vh - POP_MARGIN && pt.y - POP_OFFSET - h >= POP_MARGIN;
+    let left = pt.x + POP_OFFSET;
+    if (left + w > vw - POP_MARGIN) left = pt.x - POP_OFFSET - w;
+    const top = popUp.current ? pt.y - POP_OFFSET - h : pt.y + POP_OFFSET;
+    const pos = {
+      left: clamp(left, POP_MARGIN, Math.max(POP_MARGIN, vw - w - POP_MARGIN)),
+      top: clamp(top, POP_MARGIN, Math.max(POP_MARGIN, vh - h - POP_MARGIN)),
+    };
+    setPopPos((p) => (p && p.left === pos.left && p.top === pos.top ? p : pos));
+  };
+
+  const editorShown = editing !== null;
+  // Position before paint whenever the editor opens (or is re-opened elsewhere); follow its size.
+  useLayoutEffect(() => {
+    if (!editingId || !editorShown) {
+      popPoint.current = null;
+      setPopPos(null);
+      return;
+    }
+    popPoint.current = anchor ?? cardAnchor(editingId);
+    placeEditor(true);
+    const el = popRef.current;
+    const ro = new ResizeObserver(() => placeEditor(false));
+    if (el) ro.observe(el);
+    const onResize = () => placeEditor(false);
+    window.addEventListener("resize", onResize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", onResize);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingId, anchor, editorShown]);
 
   const yesterday = addDays(date, -1);
 
@@ -720,7 +768,7 @@ function DayGrid({
                   hourLine ? "border-zinc-700" : "border-zinc-800/50"
                 } ${dropSlot === i ? "bg-accent/25" : "hover:bg-zinc-800/30"}`}
                 style={{ top: i * SLOT_PX, height: SLOT_PX }}
-                onClick={() => void createAtSlot(i)}
+                onClick={(ev) => void createAtSlot(i, { x: ev.clientX, y: ev.clientY })}
                 onDragOver={(e) => {
                   if (!isMilestoneDrag(e)) return;
                   e.preventDefault();
@@ -805,6 +853,7 @@ function DayGrid({
                 <div
                   key={sg.key}
                   data-block-card
+                  data-block-id={b.id}
                   aria-selected={selected}
                   onPointerDown={(ev) => startMove(ev, b)}
                   onContextMenu={(ev) => {
@@ -813,7 +862,7 @@ function DayGrid({
                     setSelectedId(b.id);
                     setMenu({ block: b, x: ev.clientX, y: ev.clientY });
                   }}
-                  onClick={() => {
+                  onClick={(ev) => {
                     const sc = suppressClick.current;
                     if (sc && sc.id === b.id && Date.now() < sc.until) {
                       suppressClick.current = null;
@@ -821,7 +870,8 @@ function DayGrid({
                     }
                     setSelectedId(b.id);
                     setRecurringFor(null);
-                    setEditingId((cur) => (cur === b.id ? null : b.id));
+                    if (editingId === b.id) closeEditor(false);
+                    else openEditor(b.id, { x: ev.clientX, y: ev.clientY });
                   }}
                   className={`pointer-events-auto absolute cursor-pointer select-none overflow-hidden rounded-sm border-l-[3px] px-2 text-[12px] leading-5 transition-[opacity,box-shadow] duration-150 ease-out ${
                     selected && focused
@@ -946,7 +996,14 @@ function DayGrid({
               block={editing}
               links={linksByBlock.get(editing.id) ?? []}
               goals={goals}
-              style={popoverStyle(editing)}
+              style={{
+                position: "fixed",
+                // Before the first measurement it sits inside the window (not hidden, so the
+                // name field's autoFocus still lands); the layout effect moves it before paint.
+                left: popPos?.left ?? POP_MARGIN,
+                top: popPos?.top ?? POP_MARGIN,
+                zIndex: 55,
+              }}
               initialRecurringOpen={recurringFor === editing.id}
               onClose={() => closeEditor(true)}
               onChanged={onChanged}
@@ -975,7 +1032,7 @@ function DayGrid({
           onMakeRecurring={() => {
             setMenu(null);
             setRecurringFor(menu.block.id);
-            setEditingId(menu.block.id);
+            openEditor(menu.block.id, { x: menu.x, y: menu.y });
           }}
         />
       )}
